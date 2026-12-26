@@ -21,7 +21,7 @@ _PREWEIGHT_MAX_TOKENS = 1024
 _STANDARD_DECODE_BATCH_SIZES = (1, 4, 8, 16, 32, 64, 96, 128, 192, 256)
 
 
-def _deepep_runtime_capabilities() -> tuple[str, int, int, bool]:
+def _deepep_runtime_capabilities() -> tuple[str, int, int, bool, bool]:
     """Check the selected Python and native entry points before any buffer collective."""
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
         raise RuntimeError("The hardware profile does not support MegaMoE")
@@ -32,6 +32,11 @@ def _deepep_runtime_capabilities() -> tuple[str, int, int, bool]:
     config = get_current_vllm_config()
     use_a4 = is_optimized_deepgemm_mega_moe_requested(config)
     capacity = config.scheduler_config.max_num_batched_tokens
+    draft = _dspark_config(config)
+    if draft is not None:
+        # Probe the view API on every rank before any rank enters its constructor.
+        from vllm_ascend.ops.fused_moe.deepep_mega_moe_buffer import DSparkBuffers  # noqa: F401
+
     kernel = "fp4_fp4_mega_moe" if use_a4 else "fp8_fp4_mega_moe"
     # The Python package also ships with wheels built without the inference extension.
     # TODO(Ascend/DeepEP#66): remove the read-only probe when DeepEP publishes a native capability API.
@@ -47,7 +52,18 @@ def _deepep_runtime_capabilities() -> tuple[str, int, int, bool]:
     ):
         if not callable(getattr(obj, name, None)):
             raise RuntimeError(f"DeepEP MegaMoE is missing {name}")
-    return kernel, capacity, extension.api_protocol, bool(extension.ll_device_supported())
+    if not use_a4:
+        for name in (
+            "_interleave_gate_up_128",
+            "_tilepack_fp4_for_nz_cast",
+            "_cast_fp4_nz",
+            "_check_fp4_weight_format",
+            "_pack_weight_scale_blocks",
+            "_RoutedWeightPair",
+        ):
+            if not callable(getattr(api, name, None)):
+                raise RuntimeError(f"DeepEP MegaMoE is missing {name}")
+    return kernel, capacity, extension.api_protocol, bool(extension.ll_device_supported()), draft is not None
 
 
 def require_deepep_mega_moe(group) -> None:
@@ -81,6 +97,55 @@ def _nd_pair(pair, shared, a4):
     return data, scales.view(torch.float8_e8m0fnu)
 
 
+@torch.inference_mode(False)
+def _pack_tiled_projection(pair, *, gate_up):
+    """Bound the temporary size of DeepEP #66's expert-local FP4 tilepack.
+
+    A 48-expert gate/up projection occupies 540 MiB. The standard transform
+    holds several copies during tile packing. Rearrange a few experts at
+    a time, then run the same NZ cast and scale transform on the full layer.
+    """
+    from deep_ep_experimental.megamoe import api
+
+    weight, scale = pair
+    tiled = torch.empty_like(weight)
+    for src, dst in zip(weight.split(8), tiled.split(8)):
+        if gate_up:
+            src = api._interleave_gate_up_128(src)
+        dst.copy_(api._tilepack_fp4_for_nz_cast(src))
+    packed = api._cast_fp4_nz(tiled)
+    api._check_fp4_weight_format(packed, "l1_weights" if gate_up else "l2_weights")
+    if gate_up:
+        scale = api._interleave_gate_up_128(scale.view(torch.uint8)).view(torch.float8_e8m0fnu)
+    return api._RoutedWeightPair(
+        (packed, api._pack_weight_scale_blocks(scale)), tiled=True, fused=True if gate_up else None
+    )
+
+
+def _dspark_config(config):
+    spec = getattr(config, "speculative_config", None)
+    if getattr(spec, "method", None) == "dspark":
+        draft = spec.draft_model_config.hf_text_config
+        if getattr(draft, "dspark_n_routed_experts", None) is not None:
+            return draft
+    return None
+
+
+def _dspark_shape(config, target):
+    draft = _dspark_config(config)
+    if draft is None:
+        return None
+    _, capacity, _, hidden, intermediate = target
+    # Context tokens only update WKV. Draft MoE sees one fixed-size query
+    # block per request. Two full preweight buckets keep prefill on the
+    # same MTE path (>1024) without reserving another prompt-sized window.
+    if capacity > _PREWEIGHT_MAX_TOKENS:
+        queries = config.scheduler_config.max_num_seqs * config.speculative_config.num_speculative_tokens
+        capture = config.compilation_config.cudagraph_capture_sizes or ()
+        capacity = min(capacity, max(2 * _PREWEIGHT_MAX_TOKENS, queries, *capture))
+    return draft.n_routed_experts, capacity, draft.num_experts_per_tok, hidden, intermediate
+
+
 def _collect_prepare_bs(config, max_tokens: int) -> list[int]:
     capture = getattr(config.compilation_config, "cudagraph_capture_sizes", None) or ()
     sizes = {*_STANDARD_DECODE_BATCH_SIZES, *capture, max_tokens}
@@ -111,6 +176,11 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         self.kernel = mm.fp4_fp4_mega_moe if a4 else mm.fp8_fp4_mega_moe
 
         def pack(first, second, shared=False):
+            if not shared and not a4 and first[0].shape[0] > 8:
+                return (
+                    _pack_tiled_projection(_nd_pair(first, False, False), gate_up=True),
+                    _pack_tiled_projection(_nd_pair(second, False, False), gate_up=False),
+                )
             layout = "a4w4_nd" if a4 else ("auto" if shared else "tiled")
             options = {} if a4 else {"keep_planar": False}
             return mm.transform_weights_for_mega_moe(
@@ -120,13 +190,13 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         self._w13, self._w2 = pack((layer.w13_weight, layer.w13_weight_scale), (layer.w2_weight, layer.w2_weight_scale))
         shared, l1, l2 = self._prepare_shared_weights(layer, partial(pack, shared=True))
         self.shared_l1_weights, self.shared_l2_weights = l1, l2
-        self._prepared_bs = _collect_prepare_bs(get_current_vllm_config(), self.max_tokens)
         shape = self.num_experts, self.max_tokens, self.topk, self.hidden, self.intermediate
         key = (*shape, self.num_shared_experts, a4)
         buffers = vars(self._group).setdefault("_deepep_mega_moe_buffers", {})
         if key not in buffers:
             buffers[key] = self._create_buffer(mm, shape)
-        self.buffer, self._dummy_topk_ids, self._gate_ids_i64 = buffers[key]
+        self.buffer, self._dummy_topk_ids, self._gate_ids_i64, self._prepared_bs = buffers[key]
+        self.max_tokens = self._prepared_bs[-1]
         self.input_fp8 = self.buffer.x
         self.input_scale = self.buffer.x_sf.view(torch.uint8).view(torch.int16)
         self.topk_ids, self.topk_weights = self.buffer.topk_idx, self.buffer.topk_weights
@@ -137,27 +207,42 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
     @torch.no_grad()
     def _create_buffer(self, mm, shape):
         group = self._group
-        buffer = mm.SymmBuffer(
-            group.device_group,
-            *shape,
+        config = get_current_vllm_config()
+        options = dict(
             num_shared_experts=self.num_shared_experts,
             mma_type="fp4xfp4" if self.use_activation_4bit else "fp8xfp4",
             ranks_per_node=_resolve_ranks_per_node(group),
             route_weight_before_quant=self.max_tokens <= _PREWEIGHT_MAX_TOKENS,
             variable_token_counts=False,
         )
+        owner = getattr(group, "_deepep_dspark_buffers", None)
+        if owner is None:
+            draft = _dspark_shape(config, shape)
+            if draft is not None and (draft[0], draft[2]) != (shape[0], shape[2]):
+                from vllm_ascend.ops.fused_moe.deepep_mega_moe_buffer import DSparkBuffers
+
+                owner = DSparkBuffers(group.device_group, (shape, draft), **options)
+                group._deepep_dspark_buffers = owner
+        if owner is None:
+            buffer = mm.SymmBuffer(group.device_group, *shape, **options)
+        else:
+            matches = [s for s in owner.buffers if s[0] == shape[0] and s[2:] == shape[2:]]
+            if len(matches) != 1 or owner.options != options:
+                raise ValueError(f"Unexpected DeepEP target or DSpark configuration: {shape}, {options}")
+            buffer = owner.buffers[matches[0]]
+        self._prepared_bs = _collect_prepare_bs(config, buffer.num_max_tokens_per_rank if owner else self.max_tokens)
         for batch_size in self._prepared_bs:
             buffer.prepare(batch_size)
         torch.npu.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
         self.buffer = buffer
-        ids = torch.arange(self.max_tokens * self.topk, dtype=torch.int32, device="cpu").view(-1, self.topk)
+        ids = torch.arange(self._prepared_bs[-1] * self.topk, dtype=torch.int32, device="cpu").view(-1, self.topk)
         self._dummy_topk_ids = ((ids + group.rank_in_group * self.topk) % self.num_experts).to(buffer.x.device)
         self._pad_tail_slots(0, 1)
         self._launch(buffer.x.new_empty((1, self.hidden), dtype=torch.bfloat16))
         torch.npu.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
-        return buffer, self._dummy_topk_ids, torch.empty_like(buffer.topk_idx, dtype=torch.int64)
+        return buffer, self._dummy_topk_ids, torch.empty_like(buffer.topk_idx, dtype=torch.int64), self._prepared_bs
 
     def _resolve_pad_bs(self, count: int, capturing: bool) -> int:
         if capturing:
