@@ -22,14 +22,14 @@ _PACKAGED_DEEPGEMM = f"{_OPERATOR_PACKAGE}.deep_gemm"
 
 
 @cache
-def _deepgemm_module_name() -> str | None:
+def _deepgemm_module_name(*, allow_ascend_alias: bool = False) -> str | None:
     if find_spec(_OPERATOR_PACKAGE) is not None and find_spec(_PACKAGED_DEEPGEMM) is not None:
         return _PACKAGED_DEEPGEMM
     try:
         package = distribution("deep-gemm-ascend")
     except PackageNotFoundError:
         # 28-core images ship the Ascend projection kernels as deep_gemm.
-        if not is_28_cube_core_device():
+        if not allow_ascend_alias:
             return None
         try:
             package = distribution("deep-gemm")
@@ -88,7 +88,8 @@ def load_deepgemm_for_flashmla() -> ModuleType:
     import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
     from vllm import envs as vllm_envs
 
-    name = _deepgemm_module_name()
+    is_28_core = is_28_cube_core_device()
+    name = _deepgemm_module_name(allow_ascend_alias=is_28_core)
     if name is None:
         raise RuntimeError("Install the external DeepGEMM-Ascend wheel for this image's Torch and CANN.")
     cache_paths = os.environ.get("DG_JIT_CACHE_DIR") or os.environ.get("DJ_JIT_CACHE_DIR")
@@ -108,9 +109,7 @@ def load_deepgemm_for_flashmla() -> ModuleType:
         if exc.name == "tilelang":
             raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
-    if is_28_cube_core_device() and not all(
-        callable(getattr(module, op, None)) for op in ("get_npu_arch", "bf16_gemm_nt")
-    ):
+    if is_28_core and not all(callable(getattr(module, op, None)) for op in ("get_npu_arch", "bf16_gemm_nt")):
         raise RuntimeError("28-core C2 projection requires the Ascend build of deep_gemm with bf16_gemm_nt")
     logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module

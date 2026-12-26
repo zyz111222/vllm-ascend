@@ -134,6 +134,29 @@ def a5_npu():
         yield npu
 
 
+@pytest.mark.parametrize(
+    ("cores", "shadowed", "expected"),
+    [(28, False, "deep_gemm"), (28, True, None), (32, False, None), (36, False, None)],
+)
+def test_legacy_ascend_projection_distribution(a5_npu, cores, shadowed, expected):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cores)
+    wheel = MagicMock()
+    wheel.locate_file.return_value = "wheel/deep_gemm/__init__.py"
+    spec = SimpleNamespace(origin="other/deep_gemm/__init__.py" if shadowed else wheel.locate_file.return_value)
+    deepgemm._deepgemm_module_name.cache_clear()
+    try:
+        with (
+            patch.object(deepgemm, "find_spec", side_effect=[None, spec]),
+            patch.object(deepgemm, "distribution", side_effect=[deepgemm.PackageNotFoundError(), wheel]) as dist,
+        ):
+            assert deepgemm._deepgemm_module_name(allow_ascend_alias=cores == 28) == expected
+            assert dist.call_count == (2 if cores == 28 else 1)
+            if cores == 28:
+                dist.assert_called_with("deep-gemm")
+    finally:
+        deepgemm._deepgemm_module_name.cache_clear()
+
+
 @pytest.mark.parametrize("cube_core_num", [32, 36])
 def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, cube_core_num):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
