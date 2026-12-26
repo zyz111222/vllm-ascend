@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""FlashInfer MLA decode for DeepSeek V4.1 with the packed FlashMLA KV cache."""
+"""FlashInfer MLA for DeepSeek V4.1 prefill, decode and DSpark with paged KV."""
 
 import torch
 import torch_npu
@@ -21,7 +21,7 @@ def should_use_flashinfer_mla_3op(cube_core_num: int | None = None) -> bool:
     if cube_core_num is None:
         cube_core_num = get_npu_cube_core_num()
     if cube_core_num is None or cube_core_num <= 0:
-        raise RuntimeError("Cannot select DeepSeek V4.1 decode operators without the NPU Cube core count")
+        raise RuntimeError("Cannot select DeepSeek V4.1 MLA operators without the NPU Cube core count")
     if not is_28_cube_core_device(cube_core_num):
         return False
     load_flashinfer_mla_3op()
@@ -113,8 +113,6 @@ def _extract_weight_and_scale(linear, out_dim, in_dim):
 
 
 def prepare_qkv_weights(attn):
-    if getattr(attn, "is_native_flashmla_draft", False):
-        return
     with torch.inference_mode(False):
         qb_width = attn.wq_b.weight.numel() // Q_A_WIDTH
         attn._fi3op_wqa, attn._fi3op_sa = _extract_weight_and_scale(attn.wq_a, Q_A_WIDTH, QKV_INPUT_WIDTH)
@@ -133,8 +131,8 @@ def prepare_wo_scale(layer, row_major_scale_u8: torch.Tensor, cols: int) -> None
         layer._fi3op_wo_scale = _materialize_normal(scale).view(torch.float8_e8m0fnu)
 
 
-def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, packed_input=None):
-    """Run FlashInfer ``mla_prolog_950`` for fused decode QKV projection and SWA KV write."""
+def project_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, packed_input=None):
+    """Project query rows and write SWA KV for the same token positions."""
     tokens = hidden_states.shape[0]
     if tokens <= 0 or getattr(swa_metadata, "is_runtime_idle_dp", False):
         return None
@@ -155,7 +153,10 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
     groups = hidden_states.shape[-1] // MX_GROUP_SIZE
     descale_x = _contiguous(scale).view(torch.float8_e8m0fnu).view(tokens, groups // 2, 2)
     slots = swa_metadata.flashmla_write_slots
-    if slots is None:
+    if getattr(attn, "is_native_flashmla_draft", False):
+        if swa_metadata.causal or slots is None:
+            raise RuntimeError("FlashInfer DSpark requires noncausal SWA and flashmla_write_slots")
+    elif slots is None:
         slots = swa_metadata.flat_slot_mapping
     index = _get_slots_native(slots, tokens, step_cache)
     cache = attn.dsa_attn.swa_cache_layer.kv_cache.view(torch.float8_e4m3fn)
@@ -181,8 +182,8 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
     return q, (qr, descale_qr.view(torch.uint8).unflatten(-1, (-1, 2)))
 
 
-def decode_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, lengths):
-    """Pass real device query offsets for both uniform and variable-length decode."""
+def sparse_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, lengths):
+    """Use device offsets and both original paged caches, including for replay."""
     _, sparse_mla, _ = load_flashinfer_mla_3op()
     step_cache = _get_step_cache()
     swa = metadata.swa
@@ -201,6 +202,12 @@ def decode_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, l
         if lengths is not None:
             topk = lengths[:tokens].reshape(tokens).int().contiguous()
 
+    # Every DSpark row sees the same context and the entire draft block.
+    # Causal replay instead caps each row at its own right-aligned visible length.
+    draft = getattr(attn, "is_native_flashmla_draft", False)
+    visible = None if draft else getattr(swa, "ori_topk_length", None)
+    if visible is not None:
+        visible = visible[:tokens].reshape(tokens, 1).int().contiguous()
     attn_out, _ = sparse_mla(
         q.contiguous(),
         swa_cache.view(torch.uint8),
@@ -217,10 +224,11 @@ def decode_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, l
         topk,
         attn._fi3op_sinks,
         cmp_ratio=impl.role.compress_ratio if long_cache is not None else 1,
-        ori_mask_mode=getattr(swa, "ori_mask_mode", 4),
+        ori_mask_mode=5 if draft else 4,
         cmp_mask_mode=0,
-        ori_win_left=getattr(swa, "ori_win_left", attn.window_size - 1),
-        ori_win_right=getattr(swa, "ori_win_right", 0),
+        ori_win_left=attn.window_size if draft else attn.window_size - 1,
+        ori_win_right=0,
+        ori_topk_length=visible,
         layout_q="TND",
         layout_kv="PA_BBND",
         softmax_scale=attn.softmax_scale,

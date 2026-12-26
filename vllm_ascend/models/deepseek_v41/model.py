@@ -1388,11 +1388,15 @@ class DeepseekV41DecoderLayer(nn.Module):
             return False
         impl = self.self_attn.v41_impl
         metadata = impl._get_layer_metadata(context.attn_metadata)
-        return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and impl._pure_decode(metadata.swa)
+        return (
+            0 < metadata.swa.num_actual_tokens <= x.shape[0]
+            and not getattr(metadata.swa, "is_runtime_idle_dp", False)
+            and (hasattr(self.self_attn, "_fi3op_wqa") or impl._pure_decode(metadata.swa))
+        )
 
     def _uses_row_scale_qkv(self, x) -> bool:
         impl = getattr(self.self_attn, "v41_impl", None)
-        can_use = getattr(impl, "_can_use_flashinfer_3op_decode", None)
+        can_use = getattr(impl, "_can_use_flashinfer_3op", None)
         if not callable(can_use) or not is_forward_context_available():
             return False
         context = get_forward_context()

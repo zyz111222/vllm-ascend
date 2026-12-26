@@ -46,7 +46,7 @@ def load_flashinfer_mla_3op() -> tuple[Callable, Callable, Callable]:
             "mixed_quant_sparse_flash_mla",
             14,
             "cmp_ratio ori_mask_mode cmp_mask_mode ori_win_left ori_win_right "
-            "layout_q layout_kv softmax_scale backend return_softmax_lse",
+            "layout_q layout_kv softmax_scale backend return_softmax_lse ori_topk_length",
         ),
         _require("mla_epilogue_950", 7, "out backend"),
     )

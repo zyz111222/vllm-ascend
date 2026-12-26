@@ -185,6 +185,9 @@ def validate_flashmla_config(vllm_config, config):
         or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):
         raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+    if flashinfer_mla_3op.should_use_flashinfer_mla_3op():
+        # FlashInfer reads both KV planes directly through their block tables.
+        return None
     return _prefill_workspace_config(vllm_config, config)
 
 
@@ -209,14 +212,15 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        from vllm_ascend.third_party import flashmla
+        if not flashinfer_mla_3op.should_use_flashinfer_mla_3op():
+            from vllm_ascend.third_party import flashmla
 
-        if not flashmla.is_flashmla_available():
-            raise RuntimeError(flashmla.UNAVAILABLE_REASON or "Ascend FlashMLA is required for Prefill and DSpark")
+            if not flashmla.is_flashmla_available():
+                raise RuntimeError(flashmla.UNAVAILABLE_REASON or "Ascend FlashMLA is required for Prefill and DSpark")
+            self.flashmla = flashmla
         # Check the writer dependencies during model setup, before KV is allocated.
         from vllm_ascend.models.deepseek_v41.flashmla_kv import cache
 
-        self.flashmla = flashmla
         self.kv_ops = cache
         self.supports_fused_q_norm = get_current_hardware_profile().supports(
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION
@@ -226,14 +230,14 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     def _pure_decode(swa):
         return swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
 
-    def _can_use_flashinfer_3op_decode(self, attn, swa, dtype) -> bool:
-        if getattr(attn, "is_native_flashmla_draft", False) or getattr(swa, "is_runtime_idle_dp", False):
+    def _can_use_flashinfer_3op(self, attn, swa, dtype) -> bool:
+        if getattr(swa, "is_runtime_idle_dp", False):
             return False
         projector = attn.dsa_attn.dsa_attn.impl
         if not getattr(projector, "_use_flashinfer_3op", False):
             return False
-        if not self._pure_decode(swa) or dtype != torch.bfloat16:
-            return False
+        if dtype != torch.bfloat16:
+            raise RuntimeError("28-core FlashInfer MLA requires BF16 hidden states")
         for field in ("wqa", "wqb", "wkv", "sa", "sb", "skv", "gamma_qr", "gamma_kv", "sinks"):
             if getattr(attn, f"_fi3op_{field}", None) is None:
                 raise RuntimeError(f"28-core FlashInfer MLA QKV weight or scale not prepared: {field}")
@@ -245,10 +249,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata, *, packed_input=None):
         from vllm_ascend.models.deepseek_v41.input_projections import project_decode_qkv
 
-        if hidden_states.shape[0] > 0 and self._can_use_flashinfer_3op_decode(
-            attn, local_metadata.swa, hidden_states.dtype
-        ):
-            return flashinfer_mla_3op.project_decode_qkv(
+        if hidden_states.shape[0] > 0 and self._can_use_flashinfer_3op(attn, local_metadata.swa, hidden_states.dtype):
+            return flashinfer_mla_3op.project_qkv(
                 self, attn, hidden_states, cos, sin, local_metadata.swa, packed_input=packed_input
             )
         if (
@@ -351,22 +353,17 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
 
     @staticmethod
-    def configure_output_projection(projector, vllm_config, *, is_native_flashmla_draft: bool = False):
+    def configure_output_projection(projector, vllm_config):
         if (
             not projector.support_fp8_attention
             or getattr(projector.wo_a, "weight_scale", None) is None
             or projector.n_local_groups != 8
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
-        # TODO(Ascend/flashinfer-ascend#221): extend dispatch when the public operators
-        # support prefill and fixed per-request draft windows.
-        projector._use_flashinfer_3op = False
-        if not is_pd_decode_recompute_scheduler_enabled(vllm_config):
-            return
-        projector._use_flashinfer_3op = (
-            not is_native_flashmla_draft and flashinfer_mla_3op.should_use_flashinfer_mla_3op()
-        )
-        if projector._use_flashinfer_3op or _supports_deepgemm_fused_wo():
+        projector._use_flashinfer_3op = flashinfer_mla_3op.should_use_flashinfer_mla_3op()
+        if projector._use_flashinfer_3op or (
+            is_pd_decode_recompute_scheduler_enabled(vllm_config) and _supports_deepgemm_fused_wo()
+        ):
             for layer in (projector.wo_a, projector.wo_b):
                 method = layer.quant_method
                 if not isinstance(method, AscendLinearMethod) or not isinstance(
@@ -826,14 +823,22 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         use_fused_wo = getattr(projector.wo_a, "_flashmla_fused_wo", False)
         decode = native_draft or context.cudagraph_runtime_mode is CUDAGraphMode.FULL or self._pure_decode(swa)
         run_attention = num_tokens and not getattr(swa, "is_runtime_idle_dp", False)
-        if use_fused_wo and run_attention and not native_draft and (swa.num_prefills or not decode):
+        use_flashinfer = getattr(projector, "_use_flashinfer_3op", False)
+        if (
+            use_fused_wo
+            and not use_flashinfer
+            and run_attention
+            and not native_draft
+            and (swa.num_prefills or not decode)
+        ):
             raise RuntimeError("FlashMLA fused Wo requires decode-only batches on the PD recompute worker")
 
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
-        if packed_input is None:
-            q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
-        else:
-            q, indexer = self._preprocess(attn, hidden_states, metadata, metadata, packed_input=packed_input)
+        if run_attention or not use_flashinfer:
+            if packed_input is None:
+                q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
+            else:
+                q, indexer = self._preprocess(attn, hidden_states, metadata, metadata, packed_input=packed_input)
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
         if run_attention:
             positions = metadata.positions[:num_tokens]
@@ -843,22 +848,21 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 long_cache = context.no_compile_layers[self.long_kv_source_prefix].kv_cache
                 if attn.shared_state.topk_lengths is not None:
                     lengths = attn.shared_state.topk_lengths[:num_tokens]
-            if native_draft and (swa.causal or swa.ori_sparse_indices is None):
-                raise RuntimeError("FlashMLA DSpark requires noncausal SWA indices")
-            if decode:
-                projected = output[:num_tokens]
-                if not native_draft and self._can_use_flashinfer_3op_decode(attn, swa, hidden_states.dtype):
-                    attn_out = flashinfer_mla_3op.decode_attention(
-                        self, attn, q, metadata, swa_cache, long_cache, selected, lengths
-                    )
-                    cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
-                    flashinfer_mla_3op.project_wo(projector, attn_out, cos, sin, projected)
+            projected = output[:num_tokens]
+            if use_flashinfer:
+                attn_out = flashinfer_mla_3op.sparse_attention(
+                    self, attn, q, metadata, swa_cache, long_cache, selected, lengths
+                )
+                cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
+                flashinfer_mla_3op.project_wo(projector, attn_out, cos, sin, projected)
+            elif decode:
+                if native_draft and (swa.causal or swa.ori_sparse_indices is None):
+                    raise RuntimeError("FlashMLA DSpark requires noncausal SWA indices")
+                values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
+                if use_fused_wo:
+                    project_wo(projector, values, scale, projected)
                 else:
-                    values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
-                    if use_fused_wo:
-                        project_wo(projector, values, scale, projected)
-                    else:
-                        projected.copy_(project_wo_from_fp8(projector, values, scale))
+                    projected.copy_(project_wo_from_fp8(projector, values, scale))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
             output[num_tokens:].zero_()

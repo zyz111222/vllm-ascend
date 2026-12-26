@@ -141,9 +141,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
         prefix = kwargs["prefix"]
         # Returns (metadata_builder_cls, impl_cls); select the CP-aware implementation.
         if use_flashmla:
-            impl_cls.configure_output_projection(
-                self.dsa_attn.dsa_attn.impl, vllm_config, is_native_flashmla_draft=True
-            )
+            impl_cls.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
         self.v41_impl = impl_cls(
             prefix=prefix,
             role=DeepseekV41LayerRole(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""CPU unit tests for FlashInfer Ascend 3-op MLA decode routing and varlen safety."""
+"""CPU unit tests for FlashInfer Ascend 3-op MLA routing and varlen safety."""
 
 from __future__ import annotations
 
@@ -58,6 +58,7 @@ def test_decode_requires_compatible_public_ops(missing):
         softmax_scale,
         backend,
         return_softmax_lse,
+        ori_topk_length,
     ):
         pass
 
@@ -165,10 +166,10 @@ def test_sparse_mla_receives_device_offsets_and_returns_attention(starts, compre
         patch.object(fi3op, "get_forward_context", return_value=SimpleNamespace(additional_kwargs={})),
         patch.object(torch.Tensor, "tolist", side_effect=AssertionError("query offsets must stay on device")),
     ):
-        assert fi3op.decode_attention(impl, attn, q, metadata, cache, cmp, selected, lengths) is q
+        assert fi3op.sparse_attention(impl, attn, q, metadata, cache, cmp, selected, lengths) is q
         first_view = sparse.call_args.args[6]
         assert first_view is not cu_q
-        assert fi3op.decode_attention(impl, attn, q, metadata, cache, cmp, selected, lengths) is q
+        assert fi3op.sparse_attention(impl, attn, q, metadata, cache, cmp, selected, lengths) is q
     args, kwargs = sparse.call_args
     assert args[6] is not first_view
     assert args[6].data_ptr() == cu_q.data_ptr()
@@ -179,21 +180,25 @@ def test_sparse_mla_receives_device_offsets_and_returns_attention(starts, compre
     assert (args[2] is None) == (not compressed)
 
 
-@pytest.mark.parametrize("draft,decode", [(True, True), (False, False)])
-def test_prefill_and_draft_skip_flashinfer(draft, decode):
+@pytest.mark.parametrize("decode", [False, True])
+def test_28_core_uses_flashinfer_wo_for_all_workers(decode):
+    scheme = object.__new__(dsa_v41_flashmla.AscendW8A8MXFP8DSDynamicLinearMethod)
+    scheme.quant_method = None
+    scheme.block_size = 32
     projector = SimpleNamespace(
-        support_fp8_attention=True, n_local_groups=8, wo_a=SimpleNamespace(weight_scale=object())
+        support_fp8_attention=True,
+        n_local_groups=8,
+        wo_a=SimpleNamespace(weight_scale=object(), quant_method=dsa_v41_flashmla.AscendLinearMethod(scheme)),
+        wo_b=SimpleNamespace(quant_method=dsa_v41_flashmla.AscendLinearMethod(scheme)),
     )
     with (
-        patch.object(dsa_v41_flashmla, "_supports_deepgemm_fused_wo", return_value=False),
         patch.object(dsa_v41_flashmla, "is_pd_decode_recompute_scheduler_enabled", return_value=decode),
-        patch.object(fi3op, "should_use_flashinfer_mla_3op") as select,
+        patch.object(fi3op, "should_use_flashinfer_mla_3op", return_value=True),
     ):
-        dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(
-            projector, object(), is_native_flashmla_draft=draft
-        )
-        select.assert_not_called()
-    assert projector._use_flashinfer_3op is False
+        dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, object())
+    assert projector._use_flashinfer_3op
+    for layer in (projector.wo_a, projector.wo_b):
+        assert layer._use_flashinfer_3op and layer._flashmla_fused_wo
 
 
 def test_28_core_decode_never_switches_to_native_when_weights_are_missing(monkeypatch):
@@ -216,11 +221,12 @@ def test_28_core_decode_never_switches_to_native_when_weights_are_missing(monkey
     use_row = dsv41_model.DeepseekV41DecoderLayer._uses_row_scale_qkv
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     assert use_row(decoder, x)
-    assert not use_row(decoder, x.half())
+    with pytest.raises(RuntimeError, match="BF16"):
+        use_row(decoder, x.half())
     swa.num_prefills = 1
-    assert not use_row(decoder, x)
+    assert use_row(decoder, x)
     swa.num_decodes = 0
-    assert not use_row(decoder, x)
+    assert use_row(decoder, x)
     swa.num_decodes = 2
     swa.num_prefills = 0
     del projector.wo_b._fi3op_wo_scale
@@ -236,7 +242,8 @@ def test_28_core_decode_never_switches_to_native_when_weights_are_missing(monkey
     assert not use_row(decoder, x)
     swa.is_runtime_idle_dp = False
     attn.is_native_flashmla_draft = True
-    assert not use_row(decoder, x)
+    with pytest.raises(RuntimeError, match="QKV"):
+        use_row(decoder, x)
 
 
 def test_epilogue_writes_to_given_output():
@@ -259,6 +266,7 @@ def test_packed_prolog_preserves_indexer_qr(index_source, fused):
     rope = torch.zeros(7, 64)
     impl = SimpleNamespace(role=SimpleNamespace(is_index_source=index_source))
     attn = MagicMock()
+    attn.is_native_flashmla_draft = False
     attn._fi3op_norm_eps = 1e-6
     attn.indexer.fused_prologue_qw = object() if fused else None
     attn.dsa_attn.swa_cache_layer.kv_cache = torch.zeros(128, dtype=torch.uint8)
@@ -270,7 +278,7 @@ def test_packed_prolog_preserves_indexer_qr(index_source, fused):
         patch.object(fi3op, "load_flashinfer_mla_3op", return_value=(prolog, None, None)),
         patch.object(fi3op.torch_npu, "npu_dynamic_mx_quant") as quantize,
     ):
-        out, out_qr = fi3op.project_decode_qkv(
+        out, out_qr = fi3op.project_qkv(
             impl, attn, hidden, rope, rope, SimpleNamespace(flashmla_write_slots=slots), packed_input=(fp8, scale)
         )
     assert out is q
@@ -297,5 +305,62 @@ def test_unfused_indexer_fails_before_swa_write():
         patch.object(fi3op, "load_flashinfer_mla_3op") as load,
         pytest.raises(RuntimeError, match="fused indexer"),
     ):
-        fi3op.project_decode_qkv(impl, attn, torch.empty(1, 5120), None, None, SimpleNamespace())
+        fi3op.project_qkv(impl, attn, torch.empty(1, 5120), None, None, SimpleNamespace())
     load.assert_not_called()
+
+
+@pytest.mark.parametrize("draft,prefills", [(True, 0), (False, 1), (False, 0)])
+def test_flashinfer_forward_routes_live_tokens_and_paged_cache(monkeypatch, draft, prefills):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.role = SimpleNamespace(has_long_context=False, is_index_source=False, is_kv_source=False)
+    attn = MagicMock()
+    attn.is_native_flashmla_draft = draft
+    attn.window_size = 128
+    cache = torch.empty(8, 128, 1, 528, dtype=torch.uint8)
+    attn.dsa_attn.swa_cache_layer.kv_cache = cache
+    attn.dsa_attn.dsa_attn.impl._use_flashinfer_3op = True
+    slots = torch.arange(7, dtype=torch.int32)
+    swa = SimpleNamespace(
+        causal=not draft,
+        num_reqs=2,
+        num_decodes=2 - prefills,
+        num_prefills=prefills,
+        num_actual_reqs=2,
+        num_actual_tokens=7,
+        query_start_loc=torch.tensor([0, 6, 7], dtype=torch.int32),
+        seq_lens=torch.tensor([263, 262], dtype=torch.int32),
+        block_table=torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32),
+        ori_topk_length=torch.tensor([1, 2, 3, 4, 5, 6, 1], dtype=torch.int32)[:, None],
+        flashmla_write_slots=None if prefills else slots,
+        flat_slot_mapping=slots + 10,
+    )
+    cos, sin = torch.ones(7, 64), torch.zeros(7, 64)
+    metadata = SimpleNamespace(swa=swa, positions=torch.arange(7), rope=lambda *_: (cos, sin))
+    context = SimpleNamespace(attn_metadata={}, cudagraph_runtime_mode=None)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_forward_context", lambda: context)
+    monkeypatch.setattr(dsa_v41_flashmla, "wait_for_kv_layer_from_connector", MagicMock())
+    monkeypatch.setattr(dsa_v41_flashmla, "maybe_save_kv_layer_to_connector", MagicMock())
+    monkeypatch.setattr(impl, "_get_layer_metadata", lambda _: metadata)
+    monkeypatch.setattr(impl, "_prepare_compressed_cache", MagicMock())
+    monkeypatch.setattr(impl, "_prepare_indexer_inputs", MagicMock())
+    monkeypatch.setattr(impl, "_select_sparse_indices", MagicMock(return_value=None), raising=False)
+    q = torch.zeros(7, 64, 512, dtype=torch.bfloat16)
+    prolog = MagicMock(return_value=(q, None, None))
+    sparse = MagicMock(return_value=(q, None))
+    epilogue = MagicMock(side_effect=lambda *a, out, backend: out.fill_(1))
+    x = torch.zeros(8, 5120, dtype=torch.bfloat16)
+    with patch.object(fi3op, "load_flashinfer_mla_3op", return_value=(prolog, sparse, epilogue)):
+        output = impl.forward(
+            attn, None, x, packed_input=(x.to(torch.float8_e4m3fn), torch.zeros(8, 80, dtype=torch.int16))
+        )
+    assert prolog.call_args.args[12].data_ptr() == (swa.flat_slot_mapping if prefills else slots).data_ptr()
+    assert prolog.call_args.args[13].data_ptr() == sparse.call_args.args[1].data_ptr() == cache.data_ptr()
+    assert sparse.call_args.args[4].data_ptr() == swa.block_table.data_ptr()
+    assert sparse.call_args.kwargs["ori_mask_mode"] == (5 if draft else 4)
+    assert sparse.call_args.kwargs["ori_win_left"] == (128 if draft else 127)
+    visible = sparse.call_args.kwargs["ori_topk_length"]
+    if draft:
+        assert visible is None
+    else:
+        assert torch.equal(visible, swa.ori_topk_length)
+    assert torch.all(output[:7] == 1) and not torch.any(output[7:])

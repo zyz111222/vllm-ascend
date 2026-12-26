@@ -279,6 +279,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
         multistream_dsv4_dsa_overlap=False,
     )
     monkeypatch.setattr(dsa_v41, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(dsa_v41_flashmla.flashinfer_mla_3op, "should_use_flashinfer_mla_3op", lambda: False)
     monkeypatch.setattr(dsa_v41_flashmla, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(dsa_v41_flashmla, "uses_a5_packed_cache", lambda: True)
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
@@ -373,6 +374,7 @@ def test_flashmla_configures_single_wo_layout_only_on_recompute_decode(monkeypat
         n_local_groups=8,
     )
 
+    monkeypatch.setattr(dsa_v41_flashmla.flashinfer_mla_3op, "should_use_flashinfer_mla_3op", lambda: False)
     dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, config)
 
     for layer, original in ((projector.wo_a, wo_a_method), (projector.wo_b, wo_b_method)):

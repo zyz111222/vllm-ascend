@@ -90,13 +90,11 @@ def load_deepgemm_for_flashmla() -> ModuleType:
         cache_dir = Path(vllm_envs.VLLM_CACHE_ROOT) / "deep_gemm" / "ascend"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_paths = str(cache_dir)
-    from vllm_ascend.third_party.flashmla._load import external_flashmla_root
+    from vllm_ascend.third_party.flashmla_assets import find_flashmla_asset
 
-    flashmla_root = external_flashmla_root()
-    if flashmla_root is not None:
-        projection_cache = flashmla_root / "flashmla_projection_cache"
-        if projection_cache.is_dir():
-            cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
+    projection_cache = find_flashmla_asset("flashmla_projection_cache")
+    if projection_cache is not None and projection_cache.is_dir():
+        cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
     os.environ["DG_JIT_CACHE_DIR"] = cache_paths
     try:
         module = _import_deepgemm(name)
