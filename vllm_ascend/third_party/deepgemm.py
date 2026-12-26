@@ -28,7 +28,13 @@ def _deepgemm_module_name() -> str | None:
     try:
         package = distribution("deep-gemm-ascend")
     except PackageNotFoundError:
-        return None
+        # 28-core images ship the Ascend projection kernels as deep_gemm.
+        if not is_28_cube_core_device():
+            return None
+        try:
+            package = distribution("deep-gemm")
+        except PackageNotFoundError:
+            return None
     spec = find_spec("deep_gemm")
     if spec is not None and spec.origin is not None:
         if Path(spec.origin).resolve() == Path(str(package.locate_file("deep_gemm/__init__.py"))).resolve():
@@ -102,5 +108,9 @@ def load_deepgemm_for_flashmla() -> ModuleType:
         if exc.name == "tilelang":
             raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
+    if is_28_cube_core_device() and not all(
+        callable(getattr(module, op, None)) for op in ("get_npu_arch", "bf16_gemm_nt")
+    ):
+        raise RuntimeError("28-core C2 projection requires the Ascend build of deep_gemm with bf16_gemm_nt")
     logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module
