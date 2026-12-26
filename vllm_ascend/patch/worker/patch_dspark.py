@@ -40,6 +40,7 @@ from contextlib import AbstractContextManager, nullcontext
 from typing import cast
 from unittest.mock import patch
 
+import torch
 import vllm.envs as vllm_envs
 import vllm.model_executor.models.utils as model_utils
 import vllm.v1.worker.gpu.spec_decode.dspark.speculator as speculator_module
@@ -48,11 +49,34 @@ import vllm.v1.worker.gpu.spec_decode.eagle.utils as eagle_utils
 from vllm.distributed.parallel_state import get_pp_group
 
 from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.device.device_config import is_28_cube_core_device
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 
 _original_get_draft_quant_config = model_utils.get_draft_quant_config
 _original_load_dspark_model = dspark_utils.load_dspark_model
 _original_maybe_share_target_embed = eagle_utils.maybe_share_target_embed
+_original_should_share = eagle_utils._should_share
+
+
+def _should_share_v41_weight(eagle, flag, draft, target) -> bool:
+    # Both embedding and lm_head use Eagle's sharing policy. Keep its
+    # decisions for missing and packed weights, including per-layer heads.
+    weight = getattr(draft, "weight", None)
+    target_weight = getattr(target, "weight", None)
+    if not (
+        getattr(eagle, flag, False)
+        and isinstance(weight, torch.Tensor)
+        and isinstance(target_weight, torch.Tensor)
+        and weight.element_size() >= 2
+        and target_weight.element_size() >= 2
+        and weight.ndim == 2
+    ):
+        return _original_should_share(eagle, flag, draft, target)
+    if weight.shape != target_weight.shape:
+        return False
+    # NPU torch.equal on the whole vocabulary needs 4.93 GiB of scratch.
+    # Split into views of 1024 rows (~40 MiB of scratch at hidden=5120).
+    return all(torch.equal(a, b) for a, b in zip(weight.split(1024), target_weight.split(1024)))
 
 
 def _pp_safe_maybe_share_target_embed(draft_model, draft_inner, target_inner):
@@ -89,7 +113,10 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
         partition_mask = cast(AbstractContextManager[None], nullcontext())
         if spec_pp_support is not None:
             partition_mask = patch.object(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
-        with partition_mask, draft_config_context():
+        share_check = cast(AbstractContextManager[None], nullcontext())
+        if "DeepseekV41DSparkModel" in draft_model_config.architectures and is_28_cube_core_device():
+            share_check = patch.object(eagle_utils, "_should_share", _should_share_v41_weight)
+        with partition_mask, share_check, draft_config_context():
             return _original_load_dspark_model(target_model, vllm_config)
     finally:
         eagle_utils.maybe_share_target_embed = _original_maybe_share_target_embed
