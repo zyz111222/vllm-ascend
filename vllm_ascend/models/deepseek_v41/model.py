@@ -1368,7 +1368,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             norm=norm,
         )
         if self._can_emit_packed_attention_input(x):
-            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args)
+            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args, row_scale=self._uses_row_scale_qkv(x))
             mhc_state.attention_qkv = (activation, scale)
         else:
             residual, x, post, comb, pre = mega_mhc(*args)
@@ -1379,7 +1379,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.use_sequence_parallel
             or self.use_pcp
             or x.dtype != torch.bfloat16
-            or not hasattr(self.self_attn, "packed_qkv_weight")
+            or not (hasattr(self.self_attn, "packed_qkv_weight") or hasattr(self.self_attn, "_fi3op_wqa"))
             or not is_forward_context_available()
         ):
             return False
@@ -1389,6 +1389,17 @@ class DeepseekV41DecoderLayer(nn.Module):
         impl = self.self_attn.v41_impl
         metadata = impl._get_layer_metadata(context.attn_metadata)
         return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and impl._pure_decode(metadata.swa)
+
+    def _uses_row_scale_qkv(self, x) -> bool:
+        impl = getattr(self.self_attn, "v41_impl", None)
+        can_use = getattr(impl, "_can_use_flashinfer_3op_decode", None)
+        if not callable(can_use) or not is_forward_context_available():
+            return False
+        context = get_forward_context()
+        if context.attn_metadata is None:
+            return False
+        metadata = impl._get_layer_metadata(context.attn_metadata)
+        return bool(can_use(self.self_attn, metadata.swa, x.dtype))
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""

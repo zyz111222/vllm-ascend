@@ -429,7 +429,6 @@ def test_v41_quantization_declares_packed_weights(monkeypatch, model_type, group
         ([32, 36], 0, False, None),
         ([32, None], 0, False, "Could not verify"),
         ([32, None], 1, False, None),
-        ([None, None], 0, False, "Could not verify"),
         ([0, 32], 0, False, "Could not verify"),
         ([32, 24], 0, True, "Disabling"),
         ([40, None], 0, True, "Disabling"),
@@ -461,6 +460,15 @@ def test_device_support_is_resolved_for_the_ep_group(context, counts, rank, fall
             warning.assert_called_once()
             assert warning.call_args.args[0].startswith(warning_prefix)
             assert warning.call_args.args[-1] == tuple(counts)
+
+
+@pytest.mark.parametrize("counts", [(None, None), (0, 0), (None, 0)])
+def test_device_support_rejects_unidentified_ep_group(context, counts):
+    backend, _, group, _ = context
+    group.world_size = len(counts)
+    group._megamoe_cube_counts = counts
+    with pytest.raises(RuntimeError, match="without a valid Cube count"):
+        backend.deepgemm_device_supported(group)
 
 
 @pytest.mark.parametrize("ep_size", [4, 16])

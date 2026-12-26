@@ -775,7 +775,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:
-            if mega_gate is None:
+            if mega_gate is None and prequantized_mx is None:
                 fused_experts_results: FusedExpertsResult = self.quant_method.apply(
                     layer=self,
                     x=hidden_states,
@@ -789,8 +789,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 fused_experts_results = self._deepgemm_mega_moe.apply(
                     self,
                     hidden_states,
-                    None,
-                    None,
+                    topk_weights,
+                    topk_ids,
                     gate=mega_gate,
                     prequantized_mx=prequantized_mx,
                     image_token_mask=image_token_mask,

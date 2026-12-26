@@ -102,7 +102,9 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(
-        afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_world_size, _deepgemm_supported=deepgemm_mega_moe)
+        afc,
+        "get_ep_group",
+        lambda: SimpleNamespace(world_size=ep_world_size, _mega_moe_experts_cls=object if deepgemm_mega_moe else None),
     )
     monkeypatch.setattr(
         afc,

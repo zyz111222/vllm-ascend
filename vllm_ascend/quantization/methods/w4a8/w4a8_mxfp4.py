@@ -352,10 +352,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return
         moe_config = getattr(layer, "moe_config", None)
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
-            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
-
-            # The native packer consumes the original checkpoint weights and scales.
-            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            experts_cls = moe_config.ep_group._mega_moe_experts_cls
+            layer._deepgemm_mega_moe = experts_cls(layer)
             layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.

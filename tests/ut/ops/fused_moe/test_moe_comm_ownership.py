@@ -31,7 +31,9 @@ def test_model_snapshots_and_layer_lookup_survive_draft_registration(
         monkeypatch.setattr(comm, name, lambda config, name=name: SimpleNamespace(moe_config=config, backend=name))
     monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(comm, "deepgemm_device_supported", lambda _: True)
-    target = SimpleNamespace(ep_group=object(), ep_size=ep_size, num_experts=384, num_local_experts=384 // ep_size)
+    target = SimpleNamespace(
+        ep_group=SimpleNamespace(), ep_size=ep_size, num_experts=384, num_local_experts=384 // ep_size
+    )
     draft_experts = target.num_experts if requested and not draft_declares else 128
     draft = SimpleNamespace(
         ep_group=target.ep_group, ep_size=ep_size, num_experts=draft_experts, num_local_experts=draft_experts // ep_size

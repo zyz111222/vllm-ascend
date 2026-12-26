@@ -8,11 +8,11 @@ import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41 import mega_mhc as adapter
-from vllm_ascend.third_party import deepgemm
+from vllm_ascend.third_party import deepgemm, flashinfer
 
 
-def inputs(device):
-    tokens, routes, hidden = 2, 4, 1024
+def inputs(device, *, tokens=2, hidden=1024):
+    routes = 4
     return (
         torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device),
         torch.empty((tokens, routes, hidden), dtype=torch.bfloat16, device=device),
@@ -44,7 +44,10 @@ def test_meta_outputs_do_not_load_the_extension():
 def test_bf16_outputs_share_the_native_destination_buffers():
     args = inputs("cpu")
     dependency = MagicMock()
-    with patch.object(adapter, "load_deepgemm", return_value=dependency):
+    with (
+        patch.object(adapter, "is_28_cube_core_device", return_value=False),
+        patch.object(adapter, "load_deepgemm", return_value=dependency),
+    ):
         residual, y, post, comb, pre = adapter.mega_mhc(*args)
     dependency.mega_mhc.assert_called_once()
     call = dependency.mega_mhc.call_args
@@ -72,7 +75,10 @@ def test_direct_fp8_outputs_use_caller_destinations(gemm_layout):
         scale = torch.empty(shape, dtype=torch.int16)
         destinations = {"out_scale": scale}
     dependency = MagicMock()
-    with patch.object(adapter, "load_deepgemm", return_value=dependency):
+    with (
+        patch.object(adapter, "is_28_cube_core_device", return_value=False),
+        patch.object(adapter, "load_deepgemm", return_value=dependency),
+    ):
         _, y, _, _, _ = adapter.mega_mhc_into(*args, out_fp8=activation, **destinations)
     call = dependency.mega_mhc.call_args
     assert call.kwargs["y_bf16"] is y
@@ -110,8 +116,10 @@ def test_direct_fp8_outputs_reject_two_scale_layouts():
 @pytest.fixture
 def clear_deepgemm_cache():
     deepgemm._get_deepgemm.cache_clear()
+    deepgemm.load_flashinfer_mega_mhc.cache_clear()
     yield
     deepgemm._get_deepgemm.cache_clear()
+    deepgemm.load_flashinfer_mega_mhc.cache_clear()
 
 
 @pytest.fixture
@@ -179,3 +187,156 @@ def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_
 def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_npu):
     with patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")):
         assert not deepgemm.supports_deepgemm_mega_mhc()
+
+
+def test_28core_requires_public_flashinfer_even_if_deepgemm_is_installed(clear_deepgemm_cache, a5_npu):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=28)
+
+    def mega_mhc(
+        *args,
+        sinkhorn_iters,
+        rmsnorm_eps,
+        hc_norm_eps,
+        hc_pre_eps,
+        hc_post_scale,
+        sinkhorn_eps,
+        rmsnorm_scale,
+        y_sf_layout,
+        y_bf16,
+        y_fp8,
+        y_fp4,
+        y_fp4_sf_layout,
+        out,
+    ):
+        pass
+
+    with patch.object(flashinfer, "import_module", return_value=SimpleNamespace(mega_mhc=mega_mhc)) as load:
+        assert deepgemm.supports_deepgemm_mega_mhc()
+        assert deepgemm.load_flashinfer_mega_mhc() is mega_mhc
+    load.assert_called_once_with("flashinfer.deepseek_v4_1")
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["pre-mxfp4", "missing"])
+def test_28core_fails_early_without_flashinfer_mxfp4(clear_deepgemm_cache, a5_npu, missing):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=28)
+    old_module = SimpleNamespace(mega_mhc=lambda *args, out=None: None)
+    with (
+        patch.object(
+            flashinfer, "import_module", return_value=old_module, side_effect=ImportError if missing else None
+        ),
+        pytest.raises(RuntimeError, match="mega_mhc" if missing else "y_fp4"),
+    ):
+        deepgemm.supports_deepgemm_mega_mhc()
+
+
+@pytest.fixture
+def flashinfer_op():
+    op = MagicMock()
+    with (
+        patch.object(adapter, "is_28_cube_core_device", return_value=True),
+        patch.object(adapter, "load_flashinfer_mega_mhc", return_value=op),
+        patch.object(adapter, "load_deepgemm") as deep_gemm,
+        patch.object(adapter, "_load_deepgemm_pod") as pod,
+    ):
+        yield op
+        deep_gemm.assert_not_called()
+        pod.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["bf16", "fp8", "fp4", "fp4_bytes"])
+def test_flashinfer_direct_outputs(flashinfer_op, mode):
+    rows, hidden = 5, 2048
+    args = (*inputs("cpu", tokens=rows, hidden=hidden)[:9], 1e-6, 2e-6, 17)
+    destinations = {}
+    if mode != "bf16":
+        destinations["out_fp8"] = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn)
+        destinations["out_scale"] = torch.empty((rows, hidden // 64), dtype=torch.int16)
+    emit_fp4 = mode.startswith("fp4")
+    if emit_fp4:
+        packed = torch.empty((rows, hidden // 2), dtype=torch.int8)
+        scales = torch.empty((rows, hidden // 64), dtype=torch.int16)
+        destinations["out_fp4"] = packed if mode == "fp4" else packed.view(torch.uint8)
+        destinations["out_fp4_scale"] = scales if mode == "fp4" else scales.view(torch.uint8)
+
+    residual, y, post, comb, pre = adapter.mega_mhc_into(*args, **destinations)
+    flashinfer_op.assert_called_once()
+    call = flashinfer_op.call_args
+    assert len(call.args) == 9
+    assert call.args[2] is args[2]
+    assert call.args[3].shape == (rows, 4, 1)
+    assert call.args[3].data_ptr() == args[3].data_ptr()
+    assert call.kwargs["sinkhorn_iters"] == 17
+    assert call.kwargs["rmsnorm_eps"] == call.kwargs["hc_norm_eps"] == 1e-6
+    assert call.kwargs["hc_pre_eps"] == call.kwargs["sinkhorn_eps"] == 2e-6
+    assert call.kwargs["hc_post_scale"] == 2.0
+    assert call.kwargs["y_bf16"]
+    assert call.kwargs["y_fp8"] == (mode != "bf16")
+    assert call.kwargs["y_fp4"] == emit_fp4
+    assert call.kwargs["y_sf_layout"] == call.kwargs["y_fp4_sf_layout"] == "row"
+    out = call.kwargs["out"]
+    assert len(out) == (9 if emit_fp4 else 7)
+    assert all(t.is_contiguous() for t in out)
+    assert out[0] is residual and out[2] is comb and out[3] is y and out[4] is pre
+    assert out[1].data_ptr() == post.data_ptr() and out[1].shape == (rows, 4, 1)
+    if mode != "bf16":
+        assert out[5] is destinations["out_fp8"] and out[6] is destinations["out_scale"]
+    if emit_fp4:
+        assert out[7].dtype == torch.int8 and out[7].shape == packed.shape
+        assert out[8].dtype == torch.int16 and out[8].shape == scales.shape
+        assert out[7].data_ptr() == packed.data_ptr()
+        assert out[8].data_ptr() == scales.data_ptr()
+
+
+@pytest.mark.parametrize("row_scale", [False, True])
+def test_flashinfer_qkv_scale_views_match_fake(flashinfer_op, row_scale):
+    args = inputs("cpu", tokens=5, hidden=2048)
+    *_, activation, scale = adapter.mega_mhc_qkv(*args, row_scale=row_scale)
+    *_, fake_scale = adapter.mega_mhc_qkv(*inputs("meta", tokens=5, hidden=2048), row_scale=row_scale)
+    flashinfer_op.assert_called_once()
+    kwargs = flashinfer_op.call_args.kwargs
+    assert kwargs["y_sf_layout"] == ("row" if row_scale else "col")
+    assert kwargs["out"][5] is activation
+    storage = kwargs["out"][6]
+    assert storage.is_contiguous() and storage.shape == ((5, 32) if row_scale else (8, 32))
+    assert storage.data_ptr() == scale.data_ptr()
+    assert scale.shape == fake_scale.shape == (5, 32)
+    assert scale.stride() == fake_scale.stride() == ((32, 1) if row_scale else (1, 8))
+    storage.view(-1)[35 if row_scale else 25] = 7
+    assert scale[1, 3].item() == 7
+
+
+@pytest.mark.parametrize("stride", [8, 32], ids=["missing-tail-padding", "wrong-column-stride"])
+def test_flashinfer_rejects_incompatible_gemm_scale_without_copy(flashinfer_op, stride):
+    args = inputs("cpu", tokens=5, hidden=2048)
+    fp8 = torch.empty_like(args[0], dtype=torch.float8_e4m3fn)
+    scale = torch.empty_strided((5, 32), (1, stride), dtype=torch.int16)
+    with pytest.raises(ValueError, match="GEMM scales"):
+        adapter.mega_mhc_into(*args, out_fp8=fp8, out_gemm_scale=scale)
+    flashinfer_op.assert_not_called()
+
+
+def test_flashinfer_forwards_10240_tokens_once_and_propagates_operator_limit(flashinfer_op):
+    args = inputs("meta", tokens=10240, hidden=5120)
+    flashinfer_op.side_effect = ValueError("T must be at most 8192 in this version, got 10240")
+    with pytest.raises(ValueError, match="got 10240"):
+        adapter.mega_mhc_into(*args)
+    flashinfer_op.assert_called_once()
+    assert flashinfer_op.call_args.args[0].shape == (10240, 5120)
+
+
+@pytest.mark.parametrize("cores", [32, 36])
+def test_other_cores_keep_deepgemm_pod_and_gemm_alignment(cores):
+    args = inputs("cpu", tokens=5, hidden=2048)
+    packed = torch.empty((5, 1024), dtype=torch.int8)
+    scales = torch.empty((5, 32), dtype=torch.int16)
+    with (
+        patch.object(adapter, "is_28_cube_core_device", return_value=False),
+        patch.object(adapter, "load_flashinfer_mega_mhc") as flashinfer,
+        patch.object(adapter, "_load_deepgemm_pod") as pod,
+    ):
+        fp8, gemm_scale = adapter._new_qkv_inputs(args[0])
+        assert gemm_scale.stride() == (1, 32)
+        adapter.mega_mhc_into(*args, out_fp8=fp8, out_gemm_scale=gemm_scale, out_fp4=packed, out_fp4_scale=scales)
+    flashinfer.assert_not_called()
+    pod.return_value.mega_mhc.assert_called_once()
+    assert pod.return_value.mega_mhc.call_args.kwargs["y_fp4"] is packed

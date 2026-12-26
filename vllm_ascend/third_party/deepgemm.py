@@ -11,10 +11,11 @@ from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 
-import torch
 from vllm.logger import logger
 
+from vllm_ascend.device.device_config import get_npu_cube_core_num, is_28_cube_core_device
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.third_party.flashinfer import load_flashinfer_mega_mhc
 
 _OPERATOR_PACKAGE = "vllm_ascend_kernels"
 _PACKAGED_DEEPGEMM = f"{_OPERATOR_PACKAGE}.deep_gemm"
@@ -61,8 +62,11 @@ def _get_deepgemm() -> ModuleType | None:
 def supports_deepgemm_mega_mhc() -> bool:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return False
-    properties = torch.npu.get_device_properties(torch.npu.current_device())
-    return getattr(properties, "cube_core_num", None) in (32, 36) and _get_deepgemm() is not None
+    cube_cores = get_npu_cube_core_num()
+    if cube_cores is not None and is_28_cube_core_device(cube_cores):
+        load_flashinfer_mega_mhc()
+        return True
+    return cube_cores in (32, 36) and _get_deepgemm() is not None
 
 
 def load_deepgemm() -> ModuleType:

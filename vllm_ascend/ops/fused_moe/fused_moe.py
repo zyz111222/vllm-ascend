@@ -268,8 +268,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             or (self.moe_config.tp_group.world_size > 1 and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0])
             or not self._megamoe_shared_expert_fused
             or not self.is_internal_router
-            or not self.routed_experts.can_use_mega_gate(backend, self.gate, x, image_token_mask)
         ):
+            return None
+        # DeepEP consumes the same MX views with ordinary TopK. MegaMHC
+        # also writes BF16, so the gate can still compute its logits.
+        if getattr(backend, "supports_standard_topk_mx_input", False) is True:
+            if (
+                _EXTRA_CTX.in_profile_run
+                or self.routed_experts.mix_placement
+                or get_moe_comm_type_for_layer(_EXTRA_CTX, self.routed_experts.layer_name) is not MoECommType.FUSED_MC2
+            ):
+                return None
+        elif not self.routed_experts.can_use_mega_gate(backend, self.gate, x, image_token_mask):
             return None
         return backend.mx_activation_output(x)
 
@@ -857,17 +867,22 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 hidden_states, _, _ = self._maybe_pad_hidden_states(shared_experts_input, hidden_states)
 
             backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
-            if (
+            use_mega_gate = (
                 backend is not None
                 and self._megamoe_shared_expert_fused
                 and self.is_internal_router
                 and self.routed_experts.can_use_mega_gate(backend, self.gate, hidden_states, image_token_mask)
+            )
+            if use_mega_gate or (
+                prequantized_mx is not None and getattr(backend, "supports_standard_topk_mx_input", False) is True
             ):
                 routed_out, _ = self.routed_experts.forward_impl(
                     hidden_states=hidden_states,
-                    router_logits=hidden_states,
+                    router_logits=(
+                        hidden_states if use_mega_gate else self._compute_router_logits(hidden_states, router_logits)
+                    ),
                     input_ids=input_ids,
-                    mega_gate=self.gate,
+                    mega_gate=self.gate if use_mega_gate else None,
                     prequantized_mx=prequantized_mx,
                     image_token_mask=image_token_mask,
                 )
