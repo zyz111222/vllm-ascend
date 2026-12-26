@@ -9,6 +9,7 @@ import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -855,6 +856,13 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 )
                 cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
                 flashinfer_mla_3op.project_wo(projector, attn_out, cos, sin, projected)
+                stage = "DSpark draft" if native_draft else ("prefill" if swa.num_prefills else "decode")
+                logger.info_once(
+                    "DeepSeek V4.1 FlashInfer MLA 3-op dispatched for %s (paged KV, compress_ratio=%d)",
+                    stage,
+                    self.role.compress_ratio,
+                    scope="process",
+                )
             elif decode:
                 if native_draft and (swa.causal or swa.ori_sparse_indices is None):
                     raise RuntimeError("FlashMLA DSpark requires noncausal SWA indices")
