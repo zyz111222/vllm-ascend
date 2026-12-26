@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 import vllm.envs as vllm_envs
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
@@ -79,3 +80,66 @@ def test_dspark_draft_partition_isolation(
     assert patch_dspark.model_utils.get_draft_quant_config is get_quant_config
     assert patch_dspark.dspark_utils.get_pp_group is get_pp_group
     assert "_should_share" not in vars(patch_dspark.dspark_utils)
+
+
+@pytest.mark.parametrize("is_28_core", [True, False])
+@pytest.mark.parametrize("fail", [True, False])
+def test_v41_sharing_override_scoped_to_28_core_draft_load(monkeypatch, is_28_core, fail):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(model="target"),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_model_config=SimpleNamespace(model="target", architectures=["DeepseekV41DSparkModel"]),
+        ),
+        quant_config=None,
+    )
+    original = eagle_utils._should_share
+    monkeypatch.setattr(patch_dspark, "is_28_cube_core_device", lambda: is_28_core)
+
+    def load(target, config):
+        assert eagle_utils._should_share is (patch_dspark._should_share_v41_weight if is_28_core else original)
+        if fail:
+            raise RuntimeError("draft load failed")
+        return target
+
+    monkeypatch.setattr(patch_dspark, "_original_load_dspark_model", load)
+    if fail:
+        with pytest.raises(RuntimeError, match="draft load failed"):
+            patch_dspark._load_dspark_model_with_target_quant(None, config)
+    else:
+        patch_dspark._load_dspark_model_with_target_quant(None, config)
+    assert eagle_utils._should_share is original
+
+
+@pytest.mark.parametrize("flag", ["has_own_embed_tokens", "has_own_lm_head"])
+@pytest.mark.parametrize("different_row", [None, 0, 1024, 2048])
+def test_v41_share_weight_exact_chunks(monkeypatch, flag, different_row):
+    draft_model = SimpleNamespace(**{flag: True})
+    draft = SimpleNamespace(weight=torch.ones(2049, 2, dtype=torch.bfloat16))
+    target = SimpleNamespace(weight=draft.weight.clone())
+    if different_row is not None:
+        target.weight[different_row, -1] = 0
+    equal = torch.equal
+    rows = []
+
+    def check(a, b):
+        rows.append(a.shape[0])
+        return equal(a, b)
+
+    monkeypatch.setattr(torch, "equal", check)
+    assert patch_dspark._should_share_v41_weight(draft_model, flag, draft, target) is (different_row is None)
+    assert rows == [1024, 1024, 1][: 3 if different_row is None else different_row // 1024 + 1]
+
+
+def test_v41_share_weight_preserves_eagle_rules():
+    share = patch_dspark._should_share_v41_weight
+    flag = "has_own_lm_head"
+    model = SimpleNamespace(has_own_lm_head=True)
+    weight = SimpleNamespace(weight=torch.ones(2, 2))
+    assert not share(model, flag, weight, SimpleNamespace(weight=torch.ones(3, 2)))
+    assert not share(model, flag, None, weight)
+    assert not share(model, flag, SimpleNamespace(qweight=weight.weight), weight)
+    packed = SimpleNamespace(weight=weight.weight.byte())
+    assert not share(model, flag, packed, packed)
+    assert share(SimpleNamespace(), flag, None, weight)
