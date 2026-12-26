@@ -377,6 +377,27 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     assert builder._qli_metadata is buffer
 
 
+def test_flashinfer_mqa_does_not_build_qli_metadata():
+    builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(
+        dsa_v41.AscendDSAV41IndexerMetadataBuilder
+    )
+    builder._supports_device_ops = True
+    builder._uses_a5_packed_cache = True
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512))
+    )
+    builder._device_backend = SimpleNamespace(
+        quant_lightning_indexer_metadata=Mock(side_effect=AssertionError("QLI must not be called"))
+    )
+    builder._flashinfer_mqa_only = Mock(return_value=True)
+    req = SimpleNamespace(cache_kind="index_k", cmp_residual=object())
+
+    builder._build_qli_metadata(SimpleNamespace(), req)
+
+    builder._flashinfer_mqa_only.assert_called_once_with()
+    assert not hasattr(req, "qli_metadata")
+
+
 def _impl(role):
     impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
     impl.use_deepselect_indexer = False
