@@ -257,8 +257,8 @@ def test_epilogue_writes_to_given_output():
     assert epilogue.call_args.kwargs["backend"] == "catlass_dsl"
 
 
-@pytest.mark.parametrize("index_source,fused", [(False, False), (True, True)])
-def test_packed_prolog_preserves_indexer_qr(index_source, fused):
+@pytest.mark.parametrize("index_source", [False, True])
+def test_packed_prolog_preserves_indexer_qr(index_source):
     hidden = torch.zeros(7, 5120, dtype=torch.bfloat16)
     fp8 = hidden.to(torch.float8_e4m3fn)
     scale = torch.zeros(7, 80, dtype=torch.int16)
@@ -268,7 +268,7 @@ def test_packed_prolog_preserves_indexer_qr(index_source, fused):
     attn = MagicMock()
     attn.is_native_flashmla_draft = False
     attn._fi3op_norm_eps = 1e-6
-    attn.indexer.fused_prologue_qw = object() if fused else None
+    attn.indexer.shared_q_projection = object() if index_source else None
     attn.dsa_attn.swa_cache_layer.kv_cache = torch.zeros(128, dtype=torch.uint8)
     qr = torch.empty(7, 1280, dtype=torch.float8_e4m3fn)
     q = torch.empty(7, 1, 512, dtype=torch.bfloat16)
@@ -297,13 +297,13 @@ def test_packed_prolog_preserves_indexer_qr(index_source, fused):
     assert kwargs == {"norm_eps": 1e-6}
 
 
-def test_unfused_indexer_fails_before_swa_write():
+def test_indexer_without_shared_qr_fails_before_swa_write():
     impl = SimpleNamespace(role=SimpleNamespace(is_index_source=True))
     attn = MagicMock()
-    attn.indexer.fused_prologue_qw = None
+    attn.indexer.shared_q_projection = None
     with (
         patch.object(fi3op, "load_flashinfer_mla_3op") as load,
-        pytest.raises(RuntimeError, match="fused indexer"),
+        pytest.raises(RuntimeError, match="shares MXFP8 QR"),
     ):
         fi3op.project_qkv(impl, attn, torch.empty(1, 5120), None, None, SimpleNamespace())
     load.assert_not_called()

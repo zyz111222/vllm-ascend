@@ -137,9 +137,8 @@ def project_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, packed_inp
     if tokens <= 0 or getattr(swa_metadata, "is_runtime_idle_dp", False):
         return None
     is_idx = impl.role.is_index_source
-    if is_idx and attn.indexer.fused_prologue_qw is None:
-        # The unfused indexer quantizes BF16 QR with a different scale algorithm.
-        raise RuntimeError("FlashInfer MLA requires a fused indexer on index source layers.")
+    if is_idx and getattr(attn.indexer, "shared_q_projection", None) is None:
+        raise RuntimeError("FlashInfer MLA requires an indexer that shares MXFP8 QR on index source layers.")
     prolog, _, _ = load_flashinfer_mla_3op()
     step_cache = _get_step_cache()
     if packed_input is not None and packed_input[0].shape[0]:

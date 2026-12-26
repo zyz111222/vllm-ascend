@@ -16,7 +16,9 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 
-@pytest.mark.parametrize("case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"])
+@pytest.mark.parametrize(
+    "case", ["mxfp8", "mxfp8_28", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"]
+)
 def test_indexer_qw_selection(monkeypatch, case):
     from vllm_ascend.models.deepseek_v41 import indexer
 
@@ -35,6 +37,7 @@ def test_indexer_qw_selection(monkeypatch, case):
     index_q = SimpleNamespace(quant_method=None if case in ("bf16", "index_bf16") else SimpleNamespace(quant_method=mx))
     weights_proj = SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16))
     monkeypatch.setattr(indexer, "ReplicatedLinear", Mock(side_effect=[index_q, weights_proj]))
+    monkeypatch.setattr(indexer, "is_28_cube_core_device", lambda: case == "mxfp8_28")
     monkeypatch.setattr(
         indexer.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None if case == "unpacked" else True
     )
@@ -47,6 +50,33 @@ def test_indexer_qw_selection(monkeypatch, case):
     vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
+    if case != "mxfp8_28":
+        assert layer.shared_q_projection is None
+        return
+
+    layer.process_weights_after_loading()
+    index_q.weight = index_q.weight_scale = torch.empty(1)
+    matmul = Mock(return_value=torch.empty(2, 4096, dtype=torch.bfloat16))
+    monkeypatch.setattr(torch_npu, "npu_quant_matmul", matmul)
+    qr = torch.empty((2, 1280), dtype=torch.float8_e4m3fn)
+    scale = torch.empty((2, 20, 2), dtype=torch.uint8)
+    query = layer.project_query((qr, scale))
+    assert query.shape == (2, 32, 128)
+    assert matmul.call_args.args[0] is qr
+    assert matmul.call_args.kwargs["pertoken_scale"] is scale
+    with pytest.raises(RuntimeError, match="DeepSelect"):
+        layer.select_projected(
+            query,
+            None,
+            None,
+            None,
+            SimpleNamespace(max_cache_seq_len=1),
+            is_candidate_source=False,
+            uses_candidate_filter=True,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
+            candidates=None,
+        )
 
 
 def test_dsa_v41_custom_op_forwards_its_output_buffer(monkeypatch):
