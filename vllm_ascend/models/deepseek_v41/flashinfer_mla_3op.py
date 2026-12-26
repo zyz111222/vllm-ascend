@@ -138,6 +138,10 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
     tokens = hidden_states.shape[0]
     if tokens <= 0 or getattr(swa_metadata, "is_runtime_idle_dp", False):
         return None
+    is_idx = impl.role.is_index_source
+    if is_idx and attn.indexer.fused_prologue_qw is None:
+        # The unfused indexer quantizes BF16 QR with a different scale algorithm.
+        raise RuntimeError("FlashInfer MLA requires a fused indexer on index source layers.")
     prolog, _, _ = load_flashinfer_mla_3op()
     step_cache = _get_step_cache()
     if packed_input is not None and packed_input[0].shape[0]:
@@ -156,8 +160,6 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
     index = _get_slots_native(slots, tokens, step_cache)
     cache = attn.dsa_attn.swa_cache_layer.kv_cache.view(torch.float8_e4m3fn)
     rope = (_get_rope_f32(t, tokens, step_cache).view(tokens, 1, 1, -1) for t in (sin, cos))
-    is_idx = bool(impl.role.is_index_source)
-    fused_indexer = is_idx and attn.indexer.fused_prologue_qw is not None
     weights = attn._fi3op_wqa, attn._fi3op_wqb, attn._fi3op_wkv
     scales = attn._fi3op_sa, attn._fi3op_sb, attn._fi3op_skv
     norms = attn._fi3op_gamma_qr, attn._fi3op_gamma_kv
@@ -174,12 +176,9 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
     )
     if not is_idx:
         return q, None
-    if fused_indexer:
-        # Match the Prolog's BF16 to MXFP8 conversion for each group of 32.
-        qr_fp8, _ = torch_npu.npu_dynamic_mx_quant(qr, dst_type=torch.float8_e4m3fn, scale_alg=1, max_low_bound=1e-4)
-        # Keep the Prolog exponent for all-zero groups, where DynamicMxQuant emits zero.
-        qr = (qr_fp8, descale_qr.view(torch.uint8).unflatten(-1, (-1, 2)))
-    return q, qr
+    if qr.dtype != torch.float8_e4m3fn:
+        raise RuntimeError("FlashInfer mla_prolog_950 must return FP8 QR for the indexer.")
+    return q, (qr, descale_qr.view(torch.uint8).unflatten(-1, (-1, 2)))
 
 
 def decode_attention(impl, attn, q, metadata, swa_cache, long_cache, selected, lengths):

@@ -250,7 +250,7 @@ def test_epilogue_writes_to_given_output():
     assert epilogue.call_args.kwargs["backend"] == "catlass_dsl"
 
 
-@pytest.mark.parametrize("index_source,fused", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("index_source,fused", [(False, False), (True, True)])
 def test_packed_prolog_preserves_indexer_qr(index_source, fused):
     hidden = torch.zeros(7, 5120, dtype=torch.bfloat16)
     fp8 = hidden.to(torch.float8_e4m3fn)
@@ -262,29 +262,40 @@ def test_packed_prolog_preserves_indexer_qr(index_source, fused):
     attn._fi3op_norm_eps = 1e-6
     attn.indexer.fused_prologue_qw = object() if fused else None
     attn.dsa_attn.swa_cache_layer.kv_cache = torch.zeros(128, dtype=torch.uint8)
-    qr = torch.zeros(7, 1280, dtype=torch.bfloat16)
-    quantized = (qr.to(torch.float8_e4m3fn), torch.zeros(7, 20, 2, dtype=torch.uint8))
-    q = torch.empty(7, 1, 512)
+    qr = torch.empty(7, 1280, dtype=torch.float8_e4m3fn)
+    q = torch.empty(7, 1, 512, dtype=torch.bfloat16)
     descale = torch.zeros(7, 40, dtype=torch.float8_e8m0fnu)
     prolog = MagicMock(return_value=(q, qr, descale))
     with (
         patch.object(fi3op, "load_flashinfer_mla_3op", return_value=(prolog, None, None)),
-        patch.object(fi3op.torch_npu, "npu_dynamic_mx_quant", return_value=quantized) as quantize,
+        patch.object(fi3op.torch_npu, "npu_dynamic_mx_quant") as quantize,
     ):
         out, out_qr = fi3op.project_decode_qkv(
             impl, attn, hidden, rope, rope, SimpleNamespace(flashmla_write_slots=slots), packed_input=(fp8, scale)
         )
     assert out is q
-    if fused:
-        assert out_qr[0] is quantized[0]
+    quantize.assert_not_called()
+    if index_source:
+        assert out_qr[0] is qr
         assert out_qr[1].data_ptr() == descale.data_ptr() and out_qr[1].shape == (7, 20, 2)
-        quantize.assert_called_once_with(qr, dst_type=torch.float8_e4m3fn, scale_alg=1, max_low_bound=1e-4)
+        assert out_qr[1].dtype == torch.uint8
     else:
-        assert out_qr is (qr if index_source else None)
-        quantize.assert_not_called()
+        assert out_qr is None
     args, kwargs = prolog.call_args
     assert args[0].data_ptr() == fp8.data_ptr()
     assert args[1].data_ptr() == scale.data_ptr() and args[1].shape == (7, 80, 2)
     assert args[1].dtype == torch.float8_e8m0fnu
     assert args[12].data_ptr() == slots.data_ptr()
     assert kwargs == {"norm_eps": 1e-6}
+
+
+def test_unfused_indexer_fails_before_swa_write():
+    impl = SimpleNamespace(role=SimpleNamespace(is_index_source=True))
+    attn = MagicMock()
+    attn.indexer.fused_prologue_qw = None
+    with (
+        patch.object(fi3op, "load_flashinfer_mla_3op") as load,
+        pytest.raises(RuntimeError, match="fused indexer"),
+    ):
+        fi3op.project_decode_qkv(impl, attn, torch.empty(1, 5120), None, None, SimpleNamespace())
+    load.assert_not_called()
