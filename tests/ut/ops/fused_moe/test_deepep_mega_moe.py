@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import builtins
+import importlib
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -243,3 +244,102 @@ def test_hash_router_forwards_the_same_mhc_outputs_to_deepep(monkeypatch, use_a4
     ctx.in_profile_run = False
     ctx.draft_moe_comm_types = {"moe": ascend_forward_context.MoECommType.ALLGATHER}
     assert fused_moe.AscendMoERunner.mega_mhc_mx_output(runner, x) is None
+
+
+@pytest.mark.parametrize("capacity,requests,expected", [(1024, 92, 1024), (10240, 16, 2048), (10240, 512, 2560)])
+def test_dspark_sizes_only_the_draft_queries(capacity, requests, expected):
+    draft = SimpleNamespace(dspark_n_routed_experts=128, n_routed_experts=128, num_experts_per_tok=3)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=requests),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 552]),
+    )
+    shape = (384, capacity, 6, 5120, 2304)
+    assert deepep._dspark_shape(config, shape) is None
+    config.speculative_config = SimpleNamespace(
+        method="dspark", num_speculative_tokens=5, draft_model_config=SimpleNamespace(hf_text_config=draft)
+    )
+    assert deepep._dspark_shape(config, shape) == (128, expected, 3, 5120, 2304)
+
+
+@pytest.fixture
+def dspark_buffers():
+    def check(group, name, error, metadata):
+        if error:
+            raise ValueError(error)
+
+    views = [
+        MagicMock(_mte_symm_bytes=700448768, _shared_workspace=torch.empty(32)),
+        MagicMock(_mte_symm_bytes=75497472, _shared_workspace=torch.empty(16)),
+    ]
+    runtime = MagicMock()
+    package = "deep_ep_experimental.megamoe"
+    with patch.dict(
+        sys.modules,
+        {
+            package + ".api": SimpleNamespace(_MegaRuntime=runtime),
+            package + ".mixed_ll": SimpleNamespace(MixedLL=object, _View=MagicMock(side_effect=views)),
+            package + ".validation": SimpleNamespace(collective_check=check),
+        },
+    ):
+        module = "vllm_ascend.ops.fused_moe.deepep_mega_moe_buffer"
+        sys.modules.pop(module, None)
+        owner = importlib.import_module(module).DSparkBuffers
+        yield owner, views, runtime
+
+
+@pytest.mark.parametrize("ll", [True, False])
+def test_dspark_owns_one_runtime_and_two_disjoint_windows(dspark_buffers, ll):
+    owner, (target, draft), runtime = dspark_buffers
+    target.uses_ll = draft.uses_ll = ll
+    group = object()
+    shapes = ((384, 10240, 6, 5120, 2304), (128, 2048, 3, 5120, 2304))
+    buffers = owner(group, shapes)
+    runtime.assert_called_once_with(group, 775946240, 120)
+    assert list(buffers.buffers.values()) == [target, draft]
+    assert target._runtime is draft._runtime is runtime.return_value
+    assert target._lock is draft._lock
+    assert target._ll_heap_offset == 0 and draft._ll_heap_offset == target._mte_symm_bytes
+    if ll:
+        target._bind_window.assert_called_once_with(other=None)
+        draft._bind_window.assert_called_once_with(other=target._registered)
+        assert draft._shared_workspace is not target._shared_workspace
+    else:
+        target._bind_window.assert_not_called()
+        draft._bind_window.assert_not_called()
+        assert draft._shared_workspace is target._shared_workspace
+
+
+def test_dspark_rejects_full_prompt_draft_before_shmem_init(dspark_buffers):
+    owner, (_, draft), runtime = dspark_buffers
+    draft._mte_symm_bytes = 375390208
+    with pytest.raises(ValueError, match="symmetric memory sizes"):
+        owner(object(), ((384, 10240, 6, 5120, 2304), (128, 10240, 3, 5120, 2304)))
+    runtime.assert_not_called()
+
+
+def test_dspark_unwinds_failed_draft_registration(dspark_buffers):
+    owner, (target, draft), runtime = dspark_buffers
+    target.uses_ll = draft.uses_ll = True
+    draft._bind_window.side_effect = RuntimeError("draft registration")
+    with pytest.raises(RuntimeError, match="draft registration"):
+        owner(object(), ((384, 1024, 6, 5120, 2304), (128, 1024, 3, 5120, 2304)))
+    target._unbind_window.assert_called_once_with(unused=True)
+    runtime.return_value.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("gate_up", [True, False])
+def test_fp4_pack_bounds_tile_scratch_and_preserves_expert_order(experts, gate_up):
+    api = sys.modules["deep_ep_experimental.megamoe"].api
+    api._interleave_gate_up_128.side_effect = lambda t: t.flip(1)
+    api._tilepack_fp4_for_nz_cast.side_effect = lambda t: t.flip(-1)
+    api._cast_fp4_nz.side_effect = lambda t: t
+    api._pack_weight_scale_blocks.side_effect = lambda t: t.view(torch.uint8)
+    api._RoutedWeightPair.side_effect = lambda pair, **kwargs: pair
+    weight = torch.arange(17 * 4 * 8).to(torch.uint8).reshape(17, 4, 8)
+    scale = torch.arange(17 * 4 * 2).to(torch.uint8).reshape(17, 4, 2)
+    packed, scales = deepep._pack_tiled_projection((weight, scale.view(torch.float8_e8m0fnu)), gate_up=gate_up)
+    assert [call.args[0].shape[0] for call in api._tilepack_fp4_for_nz_cast.call_args_list] == [8, 8, 1]
+    assert torch.equal(packed, (weight.flip(1) if gate_up else weight).flip(-1))
+    assert torch.equal(scales, scale.flip(1) if gate_up else scale)
+    api._cast_fp4_nz.assert_called_once()
+    assert api._RoutedWeightPair.call_args.kwargs == {"tiled": True, "fused": True if gate_up else None}

@@ -340,3 +340,21 @@ def test_other_cores_keep_deepgemm_pod_and_gemm_alignment(cores):
     flashinfer.assert_not_called()
     pod.return_value.mega_mhc.assert_called_once()
     assert pod.return_value.mega_mhc.call_args.kwargs["y_fp4"] is packed
+
+
+@pytest.mark.parametrize("rows", [552, 8192, 8193, 10240])
+def test_flashinfer_uses_one_nine_output_call_without_copy(flashinfer_op, rows):
+    hidden = 5120
+    args = inputs("meta", tokens=rows, hidden=hidden)
+    destinations = dict(
+        out_fp8=torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device="meta"),
+        out_scale=torch.empty((rows, hidden // 64), dtype=torch.int16, device="meta"),
+        out_fp4=torch.empty((rows, hidden // 2), dtype=torch.int8, device="meta"),
+        out_fp4_scale=torch.empty((rows, hidden // 64), dtype=torch.int16, device="meta"),
+    )
+    with patch.object(torch.Tensor, "copy_", side_effect=AssertionError("Unexpected MegaMHC copy")):
+        adapter.mega_mhc_into(*args, **destinations)
+    flashinfer_op.assert_called_once()
+    out = flashinfer_op.call_args.kwargs["out"]
+    assert len(out) == 9
+    assert all(result is dst for result, dst in zip(out[5:], destinations.values()))
