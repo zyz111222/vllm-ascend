@@ -1397,7 +1397,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     def _uses_row_scale_qkv(self, x) -> bool:
         impl = getattr(self.self_attn, "v41_impl", None)
         can_use = getattr(impl, "_can_use_flashinfer_3op", None)
-        if not callable(can_use) or not is_forward_context_available():
+        if impl is None or not callable(can_use) or not is_forward_context_available():
             return False
         context = get_forward_context()
         if context.attn_metadata is None:

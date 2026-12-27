@@ -25,8 +25,8 @@ def _deepep_runtime_capabilities() -> tuple[str, int, int, bool, bool]:
     """Check the selected Python and native entry points before any buffer collective."""
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
         raise RuntimeError("The hardware profile does not support MegaMoE")
-    from deep_ep_experimental import megamoe as mm
-    from deep_ep_experimental.megamoe import api
+    from deep_ep_experimental import megamoe as mm  # type: ignore[import-not-found]
+    from deep_ep_experimental.megamoe import api  # type: ignore[import-not-found]
 
     load_deepgemm_mega_gate()
     config = get_current_vllm_config()
@@ -68,6 +68,7 @@ def _deepep_runtime_capabilities() -> tuple[str, int, int, bool, bool]:
 
 def require_deepep_mega_moe(group) -> None:
     # A local import error must not strand peers in all_gather_object or SymmBuffer.
+    local: tuple[str, int, int, bool, bool] | str
     try:
         local = _deepep_runtime_capabilities()
     except Exception as exc:
@@ -124,7 +125,7 @@ def _pack_tiled_projection(pair, *, gate_up):
 
 def _dspark_config(config):
     spec = getattr(config, "speculative_config", None)
-    if getattr(spec, "method", None) == "dspark":
+    if spec is not None and getattr(spec, "method", None) == "dspark":
         draft = spec.draft_model_config.hf_text_config
         if getattr(draft, "dspark_n_routed_experts", None) is not None:
             return draft

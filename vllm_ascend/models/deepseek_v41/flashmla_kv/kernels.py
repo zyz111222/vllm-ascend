@@ -40,6 +40,7 @@ def _imports(name, globals=None, locals=None, fromlist=(), level=0):
 
 
 def _leaf(relative):
+    assert _ROOT is not None
     leaf_name = _PACKAGE + "." + relative
     file = _ROOT.joinpath(*relative.split(".")).with_suffix(".py")
     data = file.read_bytes()

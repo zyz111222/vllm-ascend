@@ -38,6 +38,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dis
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import (
     DeepGemmExperts,
     DeepGemmPackedWeights,
+    _BaseMegaMoEExperts,
     deepgemm_device_supported,
     ep_cube_counts,
 )
@@ -79,7 +80,7 @@ def resolve_mega_moe_experts_cls(group):
     if "_mega_moe_experts_cls" in vars(group):
         return group._mega_moe_experts_cls
 
-    backend = None
+    backend: type[_BaseMegaMoEExperts] | None = None
     if deepgemm_device_supported(group):
         if get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE):
             backend = DeepGemmExperts

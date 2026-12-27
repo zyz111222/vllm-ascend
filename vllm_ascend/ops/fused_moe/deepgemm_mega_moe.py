@@ -8,7 +8,7 @@ fused dispatch/GEMM/SwiGLU/combine operation, including the shared FP8 experts.
 Each EP rank owns a contiguous range of physical expert slots.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch_npu
@@ -102,7 +102,13 @@ class _BaseMegaMoEExperts:
     """Shared layer contract for backends that own symmetric activation and routing buffers."""
 
     supports_standard_topk_mx_input = False
-    _gate_ids_i64 = None
+    _gate_ids_i64: torch.Tensor | None = None
+    buffer: Any
+    input_fp8: torch.Tensor
+    input_scale: torch.Tensor
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    mega_gate: Any
 
     def __init__(self, layer):
         config = get_current_vllm_config()

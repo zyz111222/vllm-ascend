@@ -37,7 +37,7 @@ Mark draft reconstruction so disabled drafts can inherit the target collection p
 """
 
 from contextlib import AbstractContextManager, nullcontext
-from typing import cast
+from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -110,10 +110,10 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     try:
         # Native draft loading already sets PP=1, but still reads the target's
         # manual layer partition. Keep it scoped to the target model.
-        partition_mask = cast(AbstractContextManager[None], nullcontext())
+        partition_mask: AbstractContextManager[Any] = nullcontext()
         if spec_pp_support is not None:
             partition_mask = patch.object(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
-        share_check = cast(AbstractContextManager[None], nullcontext())
+        share_check: AbstractContextManager[Any] = nullcontext()
         if "DeepseekV41DSparkModel" in draft_model_config.architectures and is_28_cube_core_device():
             share_check = patch.object(eagle_utils, "_should_share", _should_share_v41_weight)
         with partition_mask, share_check, draft_config_context():

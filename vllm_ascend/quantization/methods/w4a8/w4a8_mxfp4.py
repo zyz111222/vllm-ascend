@@ -351,7 +351,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "_mxfp4_transformed", False):
             return
         moe_config = getattr(layer, "moe_config", None)
-        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+        if moe_config is not None and getattr(moe_config, "deepgemm_mega_moe", False) is True:
             experts_cls = moe_config.ep_group._mega_moe_experts_cls
             layer._deepgemm_mega_moe = experts_cls(layer)
             layer._mxfp4_transformed = True

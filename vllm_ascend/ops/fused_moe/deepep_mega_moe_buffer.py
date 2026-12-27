@@ -6,9 +6,11 @@ Extend the package's mixed_ll owner to two routing shapes of one precision.
 Keep this module lazy so 32/36-core workers never import DeepEP.
 """
 
-from deep_ep_experimental.megamoe.api import _MegaRuntime
-from deep_ep_experimental.megamoe.mixed_ll import MixedLL, _View
-from deep_ep_experimental.megamoe.validation import collective_check
+from typing import Any
+
+from deep_ep_experimental.megamoe.api import _MegaRuntime  # type: ignore[import-not-found]
+from deep_ep_experimental.megamoe.mixed_ll import MixedLL, _View  # type: ignore[import-not-found]
+from deep_ep_experimental.megamoe.validation import collective_check  # type: ignore[import-not-found]
 
 
 class DSparkBuffers(MixedLL):
@@ -36,7 +38,7 @@ class DSparkBuffers(MixedLL):
 
         self._runtime = _MegaRuntime(group, total, timeout)
         offset = 0
-        bound = []
+        bound: list[Any] = []
         try:
             for view, length in zip(self._layers, sizes):
                 view._runtime = self._runtime
