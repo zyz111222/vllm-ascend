@@ -378,14 +378,10 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
 
 
 def test_flashinfer_mqa_does_not_build_qli_metadata():
-    builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(
-        dsa_v41.AscendDSAV41IndexerMetadataBuilder
-    )
+    builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(dsa_v41.AscendDSAV41IndexerMetadataBuilder)
     builder._supports_device_ops = True
     builder._uses_a5_packed_cache = True
-    builder.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512))
-    )
+    builder.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512)))
     builder._device_backend = SimpleNamespace(
         quant_lightning_indexer_metadata=Mock(side_effect=AssertionError("QLI must not be called"))
     )
