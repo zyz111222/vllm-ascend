@@ -79,22 +79,6 @@ def test_decode_requires_compatible_public_ops(missing):
             fi3op.should_use_flashinfer_mla_3op(28)
 
 
-@pytest.mark.parametrize("bad_ops", [SimpleNamespace(), SimpleNamespace(mega_gate=lambda x: x)])
-def test_gate_requires_public_output_and_bias_arguments(bad_ops):
-    def gate(*a, bias, image_bias, image_token_mask, out):
-        pass
-
-    with patch.object(flashinfer, "import_module", return_value=SimpleNamespace(mega_gate=gate)):
-        flashinfer.load_flashinfer_mega_gate.cache_clear()
-        assert flashinfer.load_flashinfer_mega_gate() is gate
-        flashinfer.load_flashinfer_mega_gate.cache_clear()
-    with (
-        patch.object(flashinfer, "import_module", return_value=bad_ops),
-        pytest.raises(RuntimeError, match="mega_gate"),
-    ):
-        flashinfer.load_flashinfer_mega_gate()
-
-
 @pytest.mark.parametrize("inference", [False, True])
 def test_weight_preparation_reuses_regular_contiguous_storage(inference):
     with torch.inference_mode(inference):

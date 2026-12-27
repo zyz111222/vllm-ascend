@@ -85,7 +85,7 @@ def experts(monkeypatch):
     monkeypatch.setattr(deepep, "is_forward_context_available", lambda: True)
     ctx = SimpleNamespace(additional_kwargs={"in_profile_run": True, "max_tokens_across_dp": 3})
     monkeypatch.setattr(deepep, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(deepep, "load_flashinfer_mega_gate", MagicMock())
+    monkeypatch.setattr(deepep, "load_deepgemm_mega_gate", MagicMock())
     monkeypatch.setattr(deepep, "get_current_hardware_profile", MagicMock())
     monkeypatch.setattr(deepep.torch_npu, "get_npu_format", lambda _: 2, raising=False)
     monkeypatch.setattr(torch, "npu", MagicMock(is_current_stream_capturing=lambda: False), raising=False)

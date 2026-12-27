@@ -34,11 +34,6 @@ def load_flashinfer_mega_mhc() -> Callable:
 
 
 @cache
-def load_flashinfer_mega_gate() -> Callable:
-    return _require("mega_gate", 7, "bias image_bias image_token_mask out")
-
-
-@cache
 def load_flashinfer_mla_3op() -> tuple[Callable, Callable, Callable]:
     return (
         _require("mla_prolog_950", 14, "norm_eps"),

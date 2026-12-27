@@ -115,11 +115,18 @@ def test_direct_fp8_outputs_reject_two_scale_layouts():
 
 @pytest.fixture
 def clear_deepgemm_cache():
-    deepgemm._get_deepgemm.cache_clear()
-    deepgemm.load_flashinfer_mega_mhc.cache_clear()
+    caches = (
+        deepgemm._get_deepgemm,
+        deepgemm._load_external_deepgemm,
+        deepgemm.load_deepgemm_for_flashmla,
+        deepgemm.load_deepgemm_mega_gate,
+        deepgemm.load_flashinfer_mega_mhc,
+    )
+    for fn in caches:
+        fn.cache_clear()
     yield
-    deepgemm._get_deepgemm.cache_clear()
-    deepgemm.load_flashinfer_mega_mhc.cache_clear()
+    for fn in caches:
+        fn.cache_clear()
 
 
 @pytest.fixture
@@ -155,6 +162,33 @@ def test_legacy_ascend_projection_distribution(a5_npu, cores, shadowed, expected
                 dist.assert_called_with("deep-gemm")
     finally:
         deepgemm._deepgemm_module_name.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("attrs", "expected_ok"),
+    [
+        (
+            {"get_npu_arch": lambda: "950", "bf16_mega_gate": lambda *a, **kw: None, "bf16_gemm_nt": lambda *a: None},
+            True,
+        ),
+        ({"get_npu_arch": lambda: "950"}, False),
+        ({"bf16_mega_gate": lambda *a, **kw: None}, False),
+    ],
+    ids=["ascend-gate-only", "missing-gate", "missing-npu-arch"],
+)
+def test_28core_mega_gate_loads_ascend_deepgemm_without_32core_ops(clear_deepgemm_cache, a5_npu, attrs, expected_ok):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=28)
+    module = SimpleNamespace(**attrs)
+    with patch.object(deepgemm, "_load_external_deepgemm", return_value=module) as load:
+        if expected_ok:
+            assert deepgemm.load_deepgemm_mega_gate() is attrs["bf16_mega_gate"]
+            assert deepgemm.load_deepgemm_for_flashmla() is module
+            load.assert_called_with(allow_ascend_alias=True)
+            assert load.call_count == 2
+        else:
+            with pytest.raises(RuntimeError, match="bf16_mega_gate"):
+                deepgemm.load_deepgemm_mega_gate()
+            load.assert_called_once_with(allow_ascend_alias=True)
 
 
 @pytest.mark.parametrize("cube_core_num", [32, 36])

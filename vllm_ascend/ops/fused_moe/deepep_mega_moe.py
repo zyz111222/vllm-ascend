@@ -15,7 +15,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm_ascend.ascend_config import is_optimized_deepgemm_mega_moe_requested
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import _BaseMegaMoEExperts
-from vllm_ascend.third_party.flashinfer import load_flashinfer_mega_gate
+from vllm_ascend.third_party.deepgemm import load_deepgemm_mega_gate
 
 _PREWEIGHT_MAX_TOKENS = 1024
 _STANDARD_DECODE_BATCH_SIZES = (1, 4, 8, 16, 32, 64, 96, 128, 192, 256)
@@ -28,7 +28,7 @@ def _deepep_runtime_capabilities() -> tuple[str, int, int, bool, bool]:
     from deep_ep_experimental import megamoe as mm
     from deep_ep_experimental.megamoe import api
 
-    load_flashinfer_mega_gate()
+    load_deepgemm_mega_gate()
     config = get_current_vllm_config()
     use_a4 = is_optimized_deepgemm_mega_moe_requested(config)
     capacity = config.scheduler_config.max_num_batched_tokens
@@ -172,7 +172,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         from deep_ep_experimental import megamoe as mm
 
         a4 = self.use_activation_4bit
-        self.mega_gate = load_flashinfer_mega_gate()
+        self.mega_gate = load_deepgemm_mega_gate()
         self.kernel = mm.fp4_fp4_mega_moe if a4 else mm.fp8_fp4_mega_moe
 
         def pack(first, second, shared=False):

@@ -4,6 +4,7 @@
 
 import os
 import sys
+from collections.abc import Callable
 from functools import cache
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, distribution
@@ -83,13 +84,12 @@ def load_deepgemm() -> ModuleType:
 
 
 @cache
-def load_deepgemm_for_flashmla() -> ModuleType:
+def _load_external_deepgemm(*, allow_ascend_alias: bool) -> ModuleType:
     """Load once per worker from the installed Ascend operator distribution."""
     import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
     from vllm import envs as vllm_envs
 
-    is_28_core = is_28_cube_core_device()
-    name = _deepgemm_module_name(allow_ascend_alias=is_28_core)
+    name = _deepgemm_module_name(allow_ascend_alias=allow_ascend_alias)
     if name is None:
         raise RuntimeError("Install the external DeepGEMM-Ascend wheel for this image's Torch and CANN.")
     cache_paths = os.environ.get("DG_JIT_CACHE_DIR") or os.environ.get("DJ_JIT_CACHE_DIR")
@@ -101,7 +101,8 @@ def load_deepgemm_for_flashmla() -> ModuleType:
 
     projection_cache = find_flashmla_asset("flashmla_projection_cache")
     if projection_cache is not None and projection_cache.is_dir():
-        cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
+        if str(projection_cache) not in cache_paths.split(os.pathsep):
+            cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
     os.environ["DG_JIT_CACHE_DIR"] = cache_paths
     try:
         module = _import_deepgemm(name)
@@ -109,7 +110,35 @@ def load_deepgemm_for_flashmla() -> ModuleType:
         if exc.name == "tilelang":
             raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
+    logger.info(
+        "Loaded external NPU DeepGEMM %s from %s",
+        getattr(module, "__version__", "unknown"),
+        getattr(module, "__file__", "unknown"),
+    )
+    return module
+
+
+@cache
+def load_deepgemm_for_flashmla() -> ModuleType:
+    """Load once per worker from the installed Ascend operator distribution."""
+    is_28_core = is_28_cube_core_device()
+    module = _load_external_deepgemm(allow_ascend_alias=is_28_core)
     if is_28_core and not all(callable(getattr(module, op, None)) for op in ("get_npu_arch", "bf16_gemm_nt")):
         raise RuntimeError("28-core C2 projection requires the Ascend build of deep_gemm with bf16_gemm_nt")
-    logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module
+
+
+@cache
+def load_deepgemm_mega_gate() -> Callable:
+    """Load Ascend DeepGEMM's bf16_mega_gate without requiring 32/36-core MegaMoE ops."""
+    is_28_core = is_28_cube_core_device()
+    module = _load_external_deepgemm(allow_ascend_alias=is_28_core)
+    mega_gate = getattr(module, "bf16_mega_gate", None)
+    if not callable(mega_gate) or (is_28_core and not callable(getattr(module, "get_npu_arch", None))):
+        raise RuntimeError("28-core MegaGate requires the Ascend build of deep_gemm with bf16_mega_gate")
+    logger.info(
+        "Loaded Huanfang MegaGate %s from %s",
+        getattr(module, "__version__", "unknown"),
+        getattr(module, "__file__", "unknown"),
+    )
+    return mega_gate
