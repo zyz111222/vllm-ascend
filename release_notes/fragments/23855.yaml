@@ -9,3 +9,11 @@ entries:
       output throughput by 20.99%-36.40% with lower mean TPOT on 8x Ascend 950DT.
     model: DeepSeek-V4.1
     hardware: [A5]
+  - category: config
+    text: >-
+      On Ascend 950 DT, DeepSeek-V4.1 Flash users can set
+      `dsv41_stage_source_pairs` to true in `kv_transfer_config.kv_connector_extra_config`
+      to preserve source row pair order during HiSparse single-token decode.
+      This option adds a device copy and uses extra memory. It defaults to false.
+    model: DeepSeek-V4.1 Flash
+    hardware: [A5]
