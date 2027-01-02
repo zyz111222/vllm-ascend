@@ -300,6 +300,29 @@ def test_create_source_handle_standalone_binding_and_native_core():
     }
     assert handle.runtime._ascend_prepare_cache_views is prepare_cache_views
     assert callable(handle.runtime._ascend_post_create_cache_ops)
+    assert not handle._v41_stage_source_pairs
+
+    extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+    extra["dsv41_stage_source_pairs"] = True
+    vllm_config.speculative_config = None
+    with patch("vllm_ascend.models.deepseek_v41.hisparse.create_hisparse_cache_handle", _new_create):
+        with pytest.raises(ValueError, match="Top-512"):
+            create_source_handle(vllm_config, 20, spec)
+        vllm_config.model_config.hf_text_config.index_topk = 512
+        with patch("vllm_ascend.models.deepseek_v41.hisparse.envs.VLLM_BATCH_INVARIANT", False):
+            assert create_source_handle(vllm_config, 20, spec)._v41_stage_source_pairs
+            vllm_config.speculative_config = object()
+            with pytest.raises(ValueError, match="single-token"):
+                create_source_handle(vllm_config, 20, spec)
+        vllm_config.speculative_config = None
+        with (
+            patch("vllm_ascend.models.deepseek_v41.hisparse.envs.VLLM_BATCH_INVARIANT", True),
+            pytest.raises(ValueError, match="single-token"),
+        ):
+            create_source_handle(vllm_config, 20, spec)
+        extra["dsv41_stage_source_pairs"] = "false"
+        with pytest.raises(ValueError, match="boolean"):
+            create_source_handle(vllm_config, 20, spec)
 
 
 def test_backend_prepare_kv_cache_views_invokes_registered_hook_once():

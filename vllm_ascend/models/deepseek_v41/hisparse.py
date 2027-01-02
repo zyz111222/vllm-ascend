@@ -8,6 +8,7 @@ import inspect
 from dataclasses import replace
 
 import torch
+from vllm import envs
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -248,9 +249,19 @@ def create_source_handle(vllm_config, layer_number, spec):
     supports_storage_block_size = "storage_block_size" in inspect.signature(create_hisparse_cache_handle).parameters
     if supports_storage_block_size:
         kwargs["storage_block_size"] = spec.num_states
+    transfer = vllm_config.kv_transfer_config
+    extra = (transfer.kv_connector_extra_config or {}) if transfer else {}
+    stage_pairs = extra.get("dsv41_stage_source_pairs", False)
+    if type(stage_pairs) is not bool:
+        raise ValueError("dsv41_stage_source_pairs requires a boolean")
+    if stage_pairs and (
+        envs.VLLM_BATCH_INVARIANT or vllm_config.speculative_config is not None or _index_topk(vllm_config) != 512
+    ):
+        raise ValueError("Source-pair staging requires ordinary Top-512 single-token decode")
     handle = create_hisparse_cache_handle(vllm_config, _index_topk(vllm_config), **kwargs)
     if not supports_storage_block_size and spec.num_states != spec.block_size:
         _bind_compressed_storage(handle, spec.num_states)
+    handle._v41_stage_source_pairs = stage_pairs
     handle.runtime._ascend_v41_legacy_runtime = not supports_storage_block_size
     handle.runtime._ascend_post_create_cache_ops = lambda h=handle: prepare_source_attention(h)
     handle.runtime._ascend_prepare_cache_views = prepare_cache_views
@@ -401,6 +412,23 @@ def resolve_attention(handle, metadata, logical_indices, *, new_index_group, log
         # Resolver outputs dense physical row addresses over the whole slab;
         # an identity table makes those addresses meaningful to PA attention.
         table, seq_lens = handle._v41_physical_table, handle._v41_physical_lengths
+        if getattr(handle, "_v41_stage_source_pairs", False):
+            from vllm_ascend.ops.triton.hisparse_source_order import stage_source_pairs
+
+            batch = indices.shape[0]
+            if batch > handle._v41_pair_indices.shape[0]:
+                raise ValueError("Source-pair staging exceeds the decode capacity")
+            cache = stage_source_pairs(
+                cache,
+                indices,
+                lengths,
+                _host_block_table(handle),
+                metadata.req_id_per_token,
+                logical_indices,
+                runtime.index_group.shared_topk.device_topk_rows[:batch],
+            )
+            table, seq_lens = handle._v41_pair_table, handle._v41_pair_lengths
+            indices = handle._v41_pair_indices[:batch]
         attention_metadata = replace(
             metadata,
             block_table=table[: metadata.num_reqs],
@@ -447,6 +475,12 @@ def prepare_source_attention(handle):
     runtime = handle.runtime
     cache = runtime.hot.attention_cache
     handle._v41_hot_attention_cache = cache.unsqueeze(2)
+    if getattr(handle, "_v41_stage_source_pairs", False):
+        n = runtime.max_num_reqs
+        chunks = 512 // cache.shape[1]
+        handle._v41_pair_indices = torch.arange(512, dtype=torch.int32, device=cache.device).repeat(n, 1)
+        handle._v41_pair_table = torch.arange(n * chunks, dtype=torch.int32, device=cache.device).view(n, chunks)
+        handle._v41_pair_lengths = torch.full((n,), 512, dtype=torch.int32, device=cache.device)
     handle._v41_physical_table = (
         torch.arange(cache.shape[0], dtype=torch.int32, device=cache.device)
         .expand(runtime.max_num_reqs, -1)
